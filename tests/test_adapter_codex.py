@@ -1,0 +1,207 @@
+"""Tests for Codex CLI rollout discovery and transcript capture."""
+
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+XSESSION_ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(XSESSION_ROOT / "lib"))
+
+from xsession.adapter_base import discover_adapters
+from xsession.store import SessionStore
+
+THREAD = "019b0000-0000-7000-8000-000000000001"
+OTHER_THREAD = "019b0000-0000-7000-8000-000000000002"
+THIRD_THREAD = "019b0000-0000-7000-8000-000000000003"
+TIMESTAMP = "2026-12-11T03:00:00.123Z"
+
+
+def record(kind, ordinal=None, **payload):
+    row = {"timestamp": TIMESTAMP, "type": kind, "payload": payload}
+    if ordinal is not None:
+        row["ordinal"] = ordinal
+    return row
+
+
+def message(role, text, ordinal=None):
+    block_type = "output_text" if role == "assistant" else "input_text"
+    return record(
+        "response_item", ordinal, type="message", role=role,
+        content=[{"type": block_type, "text": text}],
+    )
+
+
+class CodexAdapterTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="xsession-codex-")))
+        self.sessions = self.temp / "sessions"
+        self.sessions.mkdir()
+        self.cwd = self.temp / "workspace"
+        self.cwd.mkdir()
+        env = self.enterContext(patch.dict(os.environ, CODEX_SESSIONS_DIR=str(self.sessions)))
+        for key in ("CODEX_THREAD_ID", "CODEX_SESSION_ID", "CODEX_HOME"):
+            env.pop(key, None)
+        self.adapter = discover_adapters(XSESSION_ROOT / "adapters")["codex"]
+
+    def write_rollout(self, thread, *rows, cwd=None, mtime=None):
+        log_dir = self.sessions / "2026" / "12" / "11"
+        log_dir.mkdir(parents=True, exist_ok=True)
+        path = log_dir / f"rollout-2026-12-11T03-00-00-{thread}.jsonl"
+        header = record("session_meta", 0, id=thread, cwd=str(cwd or self.cwd))
+        self.append_records(path, header, *rows)
+        if mtime is not None:
+            os.utime(path, (mtime, mtime))
+        return path
+
+    def append_records(self, path, *rows):
+        with path.open("a", encoding="utf-8") as stream:
+            for row in rows:
+                stream.write(json.dumps(row) + "\n")
+
+    def test_explicit_id_precedes_environment_and_cwd(self):
+        path = self.write_rollout(THREAD, cwd=self.temp / "different-workspace")
+        self.write_rollout(OTHER_THREAD)
+        with patch.dict(os.environ, CODEX_THREAD_ID=OTHER_THREAD):
+            self.assertEqual(
+                self.adapter.detect_log(str(self.cwd), THREAD), (path, THREAD, None),
+            )
+            self.assertEqual(
+                self.adapter.detect_log(str(self.cwd), THREAD.upper()), (path, THREAD, None),
+            )
+            found, thread, error = self.adapter.detect_log(str(self.cwd), THIRD_THREAD)
+        self.assertIsNone(found)
+        self.assertIsNone(thread)
+        self.assertIn("not found", error)
+
+    def test_native_environment_ids(self):
+        path = self.write_rollout(THREAD)
+        other = self.write_rollout(OTHER_THREAD)
+        with patch.dict(os.environ, CODEX_THREAD_ID=THREAD, CODEX_SESSION_ID=OTHER_THREAD):
+            self.assertEqual(self.adapter.detect_log(""), (path, THREAD, None))
+        with patch.dict(os.environ, CODEX_SESSION_ID=OTHER_THREAD):
+            self.assertEqual(self.adapter.detect_log(""), (other, OTHER_THREAD, None))
+        with patch.dict(os.environ, CODEX_THREAD_ID=THIRD_THREAD):
+            self.assertIsNone(self.adapter.detect_log(str(self.cwd))[0])
+
+    def test_sessions_directory_override_and_codex_home(self):
+        path = self.write_rollout(THREAD)
+        with patch.dict(os.environ, CODEX_HOME=str(self.temp / "invalid-home")):
+            self.assertEqual(self.adapter.detect_log("", THREAD), (path, THREAD, None))
+        with patch.dict(os.environ, CODEX_HOME=str(self.temp), CODEX_SESSIONS_DIR=""):
+            self.assertEqual(self.adapter.detect_log("", THREAD), (path, THREAD, None))
+
+    def test_heuristic_filters_by_cwd_and_uses_newest_mtime(self):
+        path = self.write_rollout(THREAD, mtime=1_000)
+        self.write_rollout(OTHER_THREAD, mtime=879)
+        other_cwd = self.temp / "different-workspace"
+        other = self.write_rollout(THIRD_THREAD, cwd=other_cwd, mtime=1_005)
+        alias = self.temp / "workspace-link"
+        alias.symlink_to(self.cwd, target_is_directory=True)
+        self.assertEqual(self.adapter.detect_log(str(alias)), (path, THREAD, None))
+        self.assertEqual(self.adapter.detect_log(str(other_cwd)), (other, THIRD_THREAD, None))
+        self.assertIsNone(self.adapter.detect_log(str(self.temp / "unrelated"))[0])
+
+    def test_heuristic_rejects_ambiguity_at_inclusive_boundary(self):
+        self.write_rollout(THREAD, mtime=1_000)
+        path = self.write_rollout(OTHER_THREAD, mtime=1_000)
+        for mtime in (1_000, 1_120):
+            with self.subTest(mtime=mtime):
+                os.utime(path, (mtime, mtime))
+                found, thread, error = self.adapter.detect_log(str(self.cwd))
+                self.assertIsNone(found)
+                self.assertIsNone(thread)
+                self.assertIn("Multiple recently active Codex sessions found", error)
+                self.assertIn("pass --native-id or --log-path", error)
+
+    def test_normalizes_text_context_and_tool_records(self):
+        path = self.write_rollout(
+            THREAD,
+            message("developer", "Keep the answer brief.", 1),
+            record("event_msg", 2, type="user_message", message="Read the file."),
+            message("user", "Read the file.", 3),
+            record("turn_context", 4, model="test-model", cwd=str(self.cwd)),
+            record("response_item", 5, type="function_call", name="read",
+                   call_id="call_1", arguments='{"path":"notes.txt"}'),
+            record("response_item", 6, type="function_call_output",
+                   call_id="call_1", output="first output"),
+            record("response_item", 7, type="custom_tool_call", name="exec",
+                   call_id="call_2", input="run"),
+            record("response_item", 8, type="custom_tool_call_output", call_id="call_2",
+                   output=[{"type": "input_text", "text": "line 1"},
+                           {"type": "input_image", "image_url": "ignored"},
+                           {"type": "input_text", "text": "line 2"}]),
+            record("event_msg", 9, type="agent_message", message="Done."),
+            message("assistant", "Done.", 10),
+        )
+        turns = self.adapter.parse_turns(path)
+        self.assertEqual(
+            [turn["turn_id"] for turn in turns],
+            [f"codex:{THREAD}:{ordinal}" for ordinal in (1, 3, 5, 6, 7, 8, 10)],
+        )
+        self.assertEqual([turn["role"] for turn in turns],
+                         ["system", "user", "assistant", "tool", "assistant", "tool", "assistant"])
+        self.assertEqual([turn["content"] for turn in turns],
+                         ["Keep the answer brief.", "Read the file.", "", "first output",
+                          "", "line 1\nline 2", "Done."])
+        self.assertTrue(all(turn["ts"] == TIMESTAMP and turn["cli"] == "codex" for turn in turns))
+        self.assertEqual(turns[2]["meta"]["tool_calls"], [{
+            "type": "function_call", "name": "read", "call_id": "call_1",
+            "arguments": '{"path":"notes.txt"}',
+        }])
+        self.assertEqual(turns[4]["meta"]["tool_calls"][0]["input"], "run")
+        self.assertEqual(turns[3]["meta"]["call_id"], "call_1")
+        self.assertEqual(turns[5]["meta"]["call_id"], "call_2")
+        self.assertEqual(turns[6]["meta"], {"tool_calls": [], "model": "test-model"})
+
+    def test_line_ids_stay_stable_when_older_rollout_grows(self):
+        path = self.write_rollout(THREAD, message("user", "One"))
+        with path.open("a", encoding="utf-8") as stream:
+            stream.write('null\n{"type":')
+        before = self.adapter.parse_turns(path)
+        self.assertEqual([turn["turn_id"] for turn in before], [f"codex:{THREAD}:line-2"])
+        with path.open("a", encoding="utf-8") as stream:
+            stream.write('"event_msg","payload":{"type":"task_started"}}\n')
+        self.append_records(path, message("assistant", "Two"))
+        after = self.adapter.parse_turns(path)
+        self.assertEqual(after[:-1], before)
+        self.assertEqual(after[-1]["turn_id"], f"codex:{THREAD}:line-5")
+
+    def test_save_session_deduplicates_after_append_and_explicit_log_path(self):
+        path = self.write_rollout(THREAD, message("user", "Hello", 1))
+        store_root = self.temp / "store"
+        adapter_dir = store_root / "adapters"
+        adapter_dir.mkdir(parents=True)
+        shutil.copy2(XSESSION_ROOT / "adapters" / "codex.py", adapter_dir)
+        store = SessionStore(root=store_root)
+        created = store.create_session("codex-test", cwd=str(self.cwd), cli="codex")
+        save_args = {
+            "query": created["id"], "summary_text": "# Codex test",
+            "cwd": str(self.cwd), "cli": "codex",
+        }
+
+        with patch.dict(os.environ, CODEX_THREAD_ID=THREAD):
+            first = store.save_session(**save_args, base_hash=created["base_hash"])
+        repeat = store.save_session(
+            **save_args, log_path=str(path), base_hash=first["base_hash"],
+        )
+        self.append_records(path, message("assistant", "Hi!", 2))
+        appended = store.save_session(
+            **save_args, native_id=THREAD, base_hash=repeat["base_hash"],
+        )
+
+        self.assertEqual([result["added_turns"] for result in (first, repeat, appended)], [1, 0, 1])
+        self.assertEqual(appended["total_turns"], 2)
+        self.assertEqual(appended["transcript_source"], str(path))
+        _, _, turns = store.read_turns(created["id"])
+        self.assertEqual([turn["content"] for turn in turns], ["Hello", "Hi!"])
+
+
+if __name__ == "__main__":
+    unittest.main()

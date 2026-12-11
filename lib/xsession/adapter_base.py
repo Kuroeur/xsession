@@ -1,0 +1,49 @@
+"""Adapter protocol and dynamic loader for xsession CLI log adapters."""
+
+from __future__ import annotations
+
+import importlib.util
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Callable
+
+
+@dataclass
+class AdapterSpec:
+    cli_name: str
+    path: Path
+    detect_log: Callable[..., tuple[Path | None, str | None, str | None]]
+    parse_turns: Callable[..., list[dict[str, Any]]]
+    description: str = ""
+
+
+def discover_adapters(adapters_dir: Path) -> dict[str, AdapterSpec]:
+    """Load all Python adapter modules in adapters_dir."""
+    adapters: dict[str, AdapterSpec] = {}
+    if not adapters_dir.exists():
+        return adapters
+
+    for py_file in sorted(adapters_dir.glob("*.py")):
+        if py_file.name.startswith("_"):
+            continue
+        module_name = f"xsession_adapter_{py_file.stem}"
+        spec = importlib.util.spec_from_file_location(module_name, py_file)
+        if spec is None or spec.loader is None:
+            continue
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+
+        cli_name = getattr(module, "CLI_NAME", None)
+        detect_log = getattr(module, "detect_log", None)
+        parse_turns = getattr(module, "parse_turns", None)
+        if not isinstance(cli_name, str) or not callable(detect_log) or not callable(parse_turns):
+            continue
+
+        adapters[cli_name] = AdapterSpec(
+            cli_name=cli_name,
+            path=py_file,
+            detect_log=detect_log,
+            parse_turns=parse_turns,
+            description=str(getattr(module, "DESCRIPTION", "")),
+        )
+    return adapters

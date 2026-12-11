@@ -1,0 +1,117 @@
+---
+name: xsession
+description: >-
+  Manage cross-CLI persistent sessions stored in ~/.xsession/. Use when the user
+  asks to mount/load, create, save, list, rename, archive, reopen, search, tail,
+  or export a cross-CLI session (e.g. "xsession mount <name>", "xsession save",
+  "xsession list").
+---
+
+# xsession — Cross-CLI Persistent Session Skill
+
+`xsession` persists conversations in `~/.xsession/` using immutable UUIDv7 session directories (`~/.xsession/sessions/<id>/`) with mutable human-readable names in `~/.xsession/index.json`.
+
+All deterministic storage, secret redaction, conflict detection, git drift checks, and native transcript capture are handled by the CLI tool:
+
+```bash
+~/.xsession/bin/xsession
+```
+
+## Session Pointer Rules (In-Conversation State)
+
+1. A new conversation starts **unmounted** (no global default pointer).
+2. When the user runs `xsession mount <name-or-id>` (or `xsession load <name-or-id>`) or `xsession new <name>`, remember in this conversation:
+   - `mounted_id`: the immutable UUIDv7 `id` returned by the tool
+   - `base_hash`: the latest `summary.md` hash returned by `new`, `mount`, or `save`
+3. Once mounted, all subsequent `xsession save`, `rename`, `archive`, `search`, `tail`, and `export` commands default to `mounted_id` without requiring the user to repeat the name.
+4. Always reference `mounted_id` (not the mutable name) when calling the CLI after mounting, so renames never break the pointer.
+
+## Determining `--cli` and `--native-id`
+
+When calling `xsession save`:
+- Identify your current CLI adapter name (check `~/.xsession/bin/xsession adapters`):
+  - In **Antigravity**: pass `--cli antigravity --native-id <Conversation ID>` (using the `Conversation ID` from your system context).
+  - In **Codex**: pass `--cli codex` (and `--native-id` if an explicit thread/session ID is known).
+  - In **Claude Code**: pass `--cli claude-code` (and `--native-id` if `CLAUDE_CODE_SESSION_ID` or session ID is known).
+- Never fabricate a `--native-id`. If the adapter reports ambiguity (exit code 3), stop and ask the user whether to specify `--log-path` / `--native-id` or retry with `--summary-only`.
+
+## Command Playbook
+
+### 1. List sessions (`xsession list [--all | --archived]`)
+Run:
+```bash
+~/.xsession/bin/xsession list          # active only (default)
+~/.xsession/bin/xsession list --all    # active + archived
+~/.xsession/bin/xsession list --archived
+```
+
+### 2. Create a session (`xsession new <name>`)
+Run:
+```bash
+~/.xsession/bin/xsession new "<name>" --cli <cli_name> --cwd "$(pwd)" --json
+```
+Record `id` and `base_hash` from the JSON output as this conversation's mounted pointer.
+
+### 3. Mount a session (`xsession mount <name-or-id>`, alias `load`)
+Run:
+```bash
+~/.xsession/bin/xsession mount "<name-or-id>" --cwd "$(pwd)" --json
+```
+- Record `id` and `base_hash` as this conversation's mounted pointer.
+- Read the returned `summary` and `git_drift`.
+- Reply concisely with: mounted name & short ID, status (note if `archived`), last update, current progress, and any git drift since the last save.
+- Do **not** load `transcript.jsonl` into context on mount; use `search` or `tail` only when specific historical details are needed.
+
+### 4. Save a session (`xsession save [name]`)
+- If no session is mounted yet:
+  - If `<name>` was provided, first run `xsession new "<name>" --cli <cli_name> --cwd "$(pwd)" --json` and bind the returned `id` and `base_hash`.
+  - Otherwise, ask the user for a session name.
+- Draft the updated `summary.md` in **English** using the template below (keep it concise, strictly <= 200 lines) and write it to a temporary file (e.g. `/tmp/xsession-summary-<short_id>.md`).
+- Run:
+```bash
+~/.xsession/bin/xsession save "<mounted_id>" \
+  --summary-file "/tmp/xsession-summary-<short_id>.md" \
+  --cli <cli_name> \
+  --cwd "$(pwd)" \
+  --base-hash "<base_hash>" \
+  --json
+```
+  (Include `--native-id "<id>"` whenever known.)
+- **On success**: update your remembered `base_hash` to the new `base_hash` from the output, remove the temp file, and report added turns, redaction count, and whether an archived session was auto-reactivated.
+- **On exit code 2 (conflict)**: another session modified `summary.md` since mount. Do **not** silently pass `--force`. Tell the user and offer to re-mount/merge or force overwrite.
+- **On exit code 3 (adapter missing or log ambiguous)**: do **not** guess. Report the exact error and offer `--summary-only` or onboarding via `~/.xsession/BOOTSTRAP.md`.
+
+### 5. Rename, Archive, Reopen
+```bash
+~/.xsession/bin/xsession rename "<mounted_id_or_target>" "<new-name>"
+~/.xsession/bin/xsession archive "<mounted_id_or_target>"
+~/.xsession/bin/xsession reopen "<target>"
+```
+
+### 6. Search, Tail, Export Transcript
+```bash
+~/.xsession/bin/xsession search "<mounted_id>" "<query>" --limit 10
+~/.xsession/bin/xsession tail "<mounted_id>" -n 10
+~/.xsession/bin/xsession export "<mounted_id>" --md --out /tmp/session.md
+```
+
+## Required `summary.md` Template (English, <= 200 lines)
+
+```markdown
+# <Session Name>
+
+## Goal
+<2-3 sentences describing the current objective.>
+
+## Key Decisions & Constraints
+- <Decision and rationale; things a future CLI must not accidentally undo.>
+
+## Verified Results
+- <What was tested/verified, with exact command and outcome. Note any claims that must be re-verified in code.>
+
+## In Progress & Next Steps
+- [ ] <Concrete next action>
+
+## Key Files
+- `<path>`: <role/responsibility>
+```

@@ -1,0 +1,298 @@
+"""Command-line interface for xsession."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from pathlib import Path
+from typing import Any
+
+from .adapter_base import discover_adapters
+from .export_md import export_turns_to_markdown
+from .store import SessionStore, XSessionError, atomic_write_text
+
+
+def _emit(payload: Any, as_json: bool, text_formatter) -> None:
+    if as_json:
+        print(json.dumps(payload, indent=2, ensure_ascii=False))
+    else:
+        print(text_formatter(payload))
+
+
+def _fmt_list(items: list[dict[str, Any]]) -> str:
+    if not items:
+        return "(no sessions)"
+    lines = [f"{'ID (short)':<14} {'STATUS':<9} {'CLI':<12} {'UPDATED':<20} {'NAME'}"]
+    lines.append("-" * 80)
+    for item in items:
+        sid = str(item.get("id", ""))[:12]
+        status = str(item.get("status", ""))
+        cli = str(item.get("last_cli", ""))[:11]
+        updated = str(item.get("updated_at", ""))[:19]
+        name = str(item.get("name", ""))
+        summary_line = str(item.get("summary_line", ""))
+        suffix = f"  — {summary_line}" if summary_line else ""
+        lines.append(f"{sid:<14} {status:<9} {cli:<12} {updated:<20} {name}{suffix}")
+    return "\n".join(lines)
+
+
+def _fmt_mount(data: dict[str, Any]) -> str:
+    meta = data["meta"]
+    drift = data["git_drift"]
+    lines = [
+        f"Mounted session: {data['name']} ({data['id']})",
+        f"Status: {data['status']} | Last CLI: {meta.get('last_cli', '')} | Updated: {meta.get('updated_at', '')}",
+        f"Base Hash: {data['base_hash']} | CWD: {meta.get('cwd', '')}",
+    ]
+    if data["status"] == "archived":
+        lines.append("[ARCHIVED] Read-only mount; running 'xsession save' will automatically reactivate.")
+    if drift.get("is_repo"):
+        if drift.get("drifted"):
+            lines.append("")
+            lines.append("=== Git Drift Since Last Save ===")
+            if drift.get("branch_changed"):
+                lines.append(f"Branch changed: {drift.get('saved_branch')} -> {drift.get('current_branch')}")
+            if drift.get("head_changed"):
+                lines.append(f"HEAD changed: {drift.get('saved_head')} -> {drift.get('current_head')}")
+                for c in drift.get("new_commits", []):
+                    lines.append(f"  + {c}")
+            if drift.get("dirty_count", 0) > 0:
+                lines.append(f"Uncommitted changes ({drift['dirty_count']}):")
+                for d in drift.get("dirty_preview", []):
+                    lines.append(f"  {d}")
+        else:
+            lines.append("Git: clean and matches saved HEAD.")
+    lines.append("")
+    lines.append("=== summary.md ===")
+    lines.append(data["summary"].rstrip())
+    return "\n".join(lines)
+
+
+def _fmt_save(data: dict[str, Any]) -> str:
+    parts = [
+        f"Saved session: {data['name']} ({data['id']})",
+        f"Base Hash: {data['base_hash']} | Added turns: +{data['added_turns']} (total {data['total_turns']})",
+        f"Transcript: {data['transcript_note']} | Secrets redacted: {data['redactions']}",
+    ]
+    if data.get("reactivated"):
+        parts.append("Status automatically reactivated: archived -> active")
+    return "\n".join(parts)
+
+
+def _fmt_turns(turns: list[dict[str, Any]]) -> str:
+    if not turns:
+        return "(no matching turns)"
+    lines = []
+    for t in turns:
+        role = str(t.get("role", "")).upper()
+        ts = str(t.get("ts", ""))
+        cli = str(t.get("cli", ""))
+        content = str(t.get("content", "")).strip()
+        preview = content if len(content) <= 1000 else content[:1000] + "\n... [truncated]"
+        lines.append(f"--- [{role}] {cli} @ {ts} ({t.get('turn_id', '')}) ---")
+        if preview:
+            lines.append(preview)
+        tool_calls = (t.get("meta") or {}).get("tool_calls") or []
+        if tool_calls:
+            names = ", ".join(str(tc.get("name", "?")) for tc in tool_calls)
+            lines.append(f"[tool_calls: {names}]")
+    return "\n".join(lines)
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="xsession",
+        description="Cross-CLI persistent session store and handoff manager.",
+    )
+    parser.add_argument("--root", type=Path, default=None, help="Override ~/.xsession root directory.")
+    parser.add_argument("--json", action="store_true", help="Output machine-readable JSON.")
+
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_new = sub.add_parser("new", help="Create a new persistent session.")
+    p_new.add_argument("name", help="Human-readable session name.")
+    p_new.add_argument("--cwd", default=None, help="Working directory associated with this session.")
+    p_new.add_argument("--cli", default="unknown", help="CLI name creating the session.")
+
+    p_mount = sub.add_parser("mount", aliases=["load"], help="Mount an existing session by name or ID.")
+    p_mount.add_argument("target", help="Session name, ID, or unique ID prefix.")
+    p_mount.add_argument("--cwd", default=None, help="Directory to check git drift against.")
+
+    p_save = sub.add_parser("save", help="Save summary.md and capture incremental native transcript.")
+    p_save.add_argument("target", help="Session ID or name.")
+    p_save.add_argument("--summary-file", required=True, help="Path to updated summary.md file (or '-' for stdin).")
+    p_save.add_argument("--cli", default="unknown", help="CLI adapter name (e.g. antigravity, codex, claude-code).")
+    p_save.add_argument("--native-id", default=None, help="Explicit native CLI session/conversation ID.")
+    p_save.add_argument("--log-path", default=None, help="Explicit path to native CLI log file.")
+    p_save.add_argument("--base-hash", default=None, help="Expected summary.md hash for conflict detection.")
+    p_save.add_argument("--force", action="store_true", help="Overwrite even if base-hash conflicts.")
+    p_save.add_argument("--summary-only", action="store_true", help="Skip native transcript capture.")
+    p_save.add_argument("--cwd", default=None, help="Current working directory.")
+
+    p_list = sub.add_parser("list", help="List persisted sessions.")
+    g_list = p_list.add_mutually_exclusive_group()
+    g_list.add_argument("--all", action="store_true", help="Include both active and archived sessions.")
+    g_list.add_argument("--archived", action="store_true", help="Show only archived sessions.")
+
+    p_rename = sub.add_parser("rename", help="Rename a session without changing its immutable ID.")
+    p_rename.add_argument("target", help="Session ID or current name.")
+    p_rename.add_argument("new_name", help="New human-readable name.")
+
+    p_archive = sub.add_parser("archive", help="Soft-archive a session.")
+    p_archive.add_argument("target", help="Session ID or name.")
+
+    p_reopen = sub.add_parser("reopen", help="Reactivate an archived session.")
+    p_reopen.add_argument("target", help="Session ID or name.")
+
+    p_search = sub.add_parser("search", help="Search transcript.jsonl for a keyword.")
+    p_search.add_argument("target", help="Session ID or name.")
+    p_search.add_argument("query", help="Case-insensitive search keyword.")
+    p_search.add_argument("--role", default=None, help="Filter by role (user, assistant, tool, system).")
+    p_search.add_argument("--limit", type=int, default=20, help="Max matches to return.")
+
+    p_tail = sub.add_parser("tail", help="Show recent turns from transcript.jsonl.")
+    p_tail.add_argument("target", help="Session ID or name.")
+    p_tail.add_argument("-n", "--count", type=int, default=10, help="Number of recent turns.")
+    p_tail.add_argument("--role", default=None, help="Filter by role.")
+
+    p_export = sub.add_parser("export", help="Export transcript.jsonl to readable Markdown.")
+    p_export.add_argument("target", help="Session ID or name.")
+    p_export.add_argument("--md", action="store_true", required=True, help="Export as Markdown.")
+    p_export.add_argument("--out", default=None, help="Output file path (defaults to stdout).")
+
+    sub.add_parser("adapters", help="List installed CLI log adapters.")
+
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    store = SessionStore(root=args.root)
+
+    try:
+        cmd = args.command
+        if cmd == "new":
+            res = store.create_session(name=args.name, cwd=args.cwd, cli=args.cli)
+            _emit(
+                res,
+                args.json,
+                lambda d: f"Created session: {d['name']} ({d['id']})\nBase Hash: {d['base_hash']}\nPath: {d['path']}",
+            )
+            return 0
+
+        if cmd in {"mount", "load"}:
+            res = store.mount_session(query=args.target, cwd=args.cwd)
+            _emit(res, args.json, _fmt_mount)
+            return 0
+
+        if cmd == "save":
+            if args.summary_file == "-":
+                summary_text = sys.stdin.read()
+            else:
+                spath = Path(args.summary_file).expanduser()
+                if not spath.exists():
+                    raise XSessionError(f"Summary file not found: {spath}")
+                summary_text = spath.read_text(encoding="utf-8")
+            res = store.save_session(
+                query=args.target,
+                summary_text=summary_text,
+                cli=args.cli,
+                cwd=args.cwd,
+                native_id=args.native_id,
+                log_path=args.log_path,
+                base_hash=args.base_hash,
+                force=args.force,
+                summary_only=args.summary_only,
+            )
+            _emit(res, args.json, _fmt_save)
+            return 0
+
+        if cmd == "list":
+            mode = "all" if args.all else ("archived" if args.archived else "active")
+            items = store.list_sessions(mode=mode)
+            _emit(items, args.json, _fmt_list)
+            return 0
+
+        if cmd == "rename":
+            res = store.rename_session(query=args.target, new_name=args.new_name)
+            _emit(res, args.json, lambda d: f"Renamed {d['id']}: '{d['old_name']}' -> '{d['new_name']}'")
+            return 0
+
+        if cmd == "archive":
+            res = store.set_status(query=args.target, status="archived")
+            _emit(res, args.json, lambda d: f"Archived session: {d['name']} ({d['id']})")
+            return 0
+
+        if cmd == "reopen":
+            res = store.set_status(query=args.target, status="active")
+            _emit(res, args.json, lambda d: f"Reopened session: {d['name']} ({d['id']})")
+            return 0
+
+        if cmd == "search":
+            res = store.search_turns(query=args.target, keyword=args.query, role=args.role, limit=args.limit)
+            _emit(
+                res,
+                args.json,
+                lambda d: f"Matches for '{d['query']}' in {d['name']} ({d['total_matches']} total):\n"
+                + _fmt_turns(d["matches"]),
+            )
+            return 0
+
+        if cmd == "tail":
+            res = store.tail_turns(query=args.target, count=args.count, role=args.role)
+            _emit(
+                res,
+                args.json,
+                lambda d: f"Last {len(d['turns'])} of {d['total_turns']} turns in {d['name']}:\n"
+                + _fmt_turns(d["turns"]),
+            )
+            return 0
+
+        if cmd == "export":
+            sid, meta, turns = store.read_turns(args.target)
+            md = export_turns_to_markdown(meta, turns)
+            if args.out:
+                out_path = Path(args.out).expanduser().resolve()
+                atomic_write_text(out_path, md)
+                res = {"id": sid, "out": str(out_path), "turns": len(turns)}
+                _emit(res, args.json, lambda d: f"Exported {d['turns']} turns to {d['out']}")
+            else:
+                if args.json:
+                    print(json.dumps({"id": sid, "markdown": md}, ensure_ascii=False))
+                else:
+                    print(md, end="")
+            return 0
+
+        if cmd == "adapters":
+            adapters = discover_adapters(store.adapters_dir)
+            payload = [
+                {"cli_name": a.cli_name, "path": str(a.path), "description": a.description}
+                for a in adapters.values()
+            ]
+            _emit(
+                payload,
+                args.json,
+                lambda items: "\n".join(
+                    f"- {a['cli_name']}: {a['path']}" + (f" ({a['description']})" if a["description"] else "")
+                    for a in items
+                )
+                or "(no adapters installed)",
+            )
+            return 0
+
+    except XSessionError as exc:
+        if args.json:
+            print(
+                json.dumps(
+                    {"error": str(exc), "exit_code": exc.exit_code, "details": exc.details},
+                    ensure_ascii=False,
+                ),
+                file=sys.stderr,
+            )
+        else:
+            print(f"ERROR: {exc}", file=sys.stderr)
+        return exc.exit_code
+
+    return 0

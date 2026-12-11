@@ -1,0 +1,8 @@
+# Personal session data (never commit)
+sessions/
+index.json
+
+# Python & OS artifacts
+__pycache__/
+*.py[cod]
+.DS_Store

@@ -1,0 +1,177 @@
+"""Unit tests for xsession core, redaction, conflict checks, and Antigravity adapter."""
+
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+XSESSION_ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(XSESSION_ROOT / "lib"))
+
+from xsession.cli import main as cli_main  # noqa: E402
+from xsession.redact import redact_text  # noqa: E402
+from xsession.store import SessionStore, XSessionError  # noqa: E402
+
+
+class XSessionTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = Path(tempfile.mkdtemp(prefix="xsession-test-"))
+        self.store_root = self.tmp / "store"
+        (self.store_root / "adapters").mkdir(parents=True, exist_ok=True)
+        shutil.copy2(
+            XSESSION_ROOT / "adapters" / "antigravity.py",
+            self.store_root / "adapters" / "antigravity.py",
+        )
+        self.store = SessionStore(root=self.store_root)
+
+        # Create a fake git repo for drift testing
+        self.repo = self.tmp / "repo"
+        self.repo.mkdir()
+        subprocess.run(["git", "init", "-q"], cwd=self.repo, check=True)
+        subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=self.repo, check=True)
+        subprocess.run(["git", "config", "user.name", "Tester"], cwd=self.repo, check=True)
+        (self.repo / "a.txt").write_text("v1\n", encoding="utf-8")
+        subprocess.run(["git", "add", "a.txt"], cwd=self.repo, check=True)
+        subprocess.run(["git", "commit", "-q", "-m", "initial"], cwd=self.repo, check=True)
+
+        # Create a fake Antigravity brain dir
+        self.brain = self.tmp / "brain"
+        self.conv_id = "conv-1234-test"
+        logs_dir = self.brain / self.conv_id / ".system_generated" / "logs"
+        logs_dir.mkdir(parents=True)
+        self.fake_log = logs_dir / "transcript_full.jsonl"
+        sample_lines = [
+            {
+                "step_index": 0,
+                "source": "USER_EXPLICIT",
+                "type": "USER_INPUT",
+                "created_at": "2026-12-11T03:00:00Z",
+                "content": "<USER_REQUEST>\nPlease test key sk-proj-ABCDEFGHIJKLMNOPQRSTUVWXYZ1234\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nignore\n</ADDITIONAL_METADATA>",
+            },
+            {
+                "step_index": 1,
+                "source": "MODEL",
+                "type": "PLANNER_RESPONSE",
+                "created_at": "2026-12-11T03:00:05Z",
+                "model": "gemini-4-neon-medium",
+                "content": "Sure, token ghp_1234567890abcdefghijklmnop handled.",
+            },
+        ]
+        self.fake_log.write_text(
+            "\n".join(json.dumps(x) for x in sample_lines) + "\n",
+            encoding="utf-8",
+        )
+        self._old_brain = os.environ.get("ANTIGRAVITY_BRAIN_DIR")
+        os.environ["ANTIGRAVITY_BRAIN_DIR"] = str(self.brain)
+
+    def tearDown(self) -> None:
+        if self._old_brain is None:
+            os.environ.pop("ANTIGRAVITY_BRAIN_DIR", None)
+        else:
+            os.environ["ANTIGRAVITY_BRAIN_DIR"] = self._old_brain
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_redaction(self) -> None:
+        raw = "openai=sk-proj-1234567890abcdefghij1234 hf=hf_1234567890abcdefghijklmnop"
+        red, count = redact_text(raw)
+        self.assertEqual(count, 2)
+        self.assertNotIn("sk-proj-", red)
+        self.assertNotIn("hf_123456", red)
+        self.assertIn("[REDACTED:OPENAI_KEY]", red)
+        self.assertIn("[REDACTED:HF_TOKEN]", red)
+
+    def test_lifecycle_rename_conflict_and_archive(self) -> None:
+        created = self.store.create_session("demo-task", cwd=str(self.repo), cli="antigravity")
+        sid = created["id"]
+        base_hash = created["base_hash"]
+
+        # Save with transcript capture + redaction
+        summary_v1 = "# demo-task\n\n## Goal\nVerify xsession end-to-end.\n"
+        saved = self.store.save_session(
+            query=sid,
+            summary_text=summary_v1,
+            cli="antigravity",
+            cwd=str(self.repo),
+            native_id=self.conv_id,
+            base_hash=base_hash,
+        )
+        self.assertEqual(saved["added_turns"], 2)
+        self.assertEqual(saved["redactions"], 2)
+        new_hash = saved["base_hash"]
+
+        # Saving again with same log should deduplicate turns (0 added)
+        saved2 = self.store.save_session(
+            query=sid,
+            summary_text=summary_v1 + "\n- Extra note\n",
+            cli="antigravity",
+            cwd=str(self.repo),
+            native_id=self.conv_id,
+            base_hash=new_hash,
+        )
+        self.assertEqual(saved2["added_turns"], 0)
+        self.assertEqual(saved2["total_turns"], 2)
+
+        # Conflict check with stale base_hash
+        with self.assertRaises(XSessionError) as ctx:
+            self.store.save_session(
+                query=sid,
+                summary_text="stale write",
+                cli="antigravity",
+                cwd=str(self.repo),
+                base_hash=base_hash,
+                summary_only=True,
+            )
+        self.assertEqual(ctx.exception.exit_code, 2)
+
+        # Rename keeps immutable ID
+        renamed = self.store.rename_session(sid, "renamed-task")
+        self.assertEqual(renamed["id"], sid)
+        self.assertEqual(self.store.resolve_id("renamed-task"), sid)
+        self.assertEqual(self.store.resolve_id(sid), sid)
+
+        # Git drift detection after new commit
+        (self.repo / "b.txt").write_text("v2\n", encoding="utf-8")
+        subprocess.run(["git", "add", "b.txt"], cwd=self.repo, check=True)
+        subprocess.run(["git", "commit", "-q", "-m", "second commit"], cwd=self.repo, check=True)
+        mounted = self.store.mount_session("renamed-task", cwd=str(self.repo))
+        self.assertTrue(mounted["git_drift"]["drifted"])
+        self.assertTrue(mounted["git_drift"]["head_changed"])
+        self.assertEqual(len(mounted["git_drift"]["new_commits"]), 1)
+
+        # Archive hides from default list, mount keeps archived, save reactivates
+        self.store.set_status(sid, "archived")
+        self.assertEqual(len(self.store.list_sessions("active")), 0)
+        self.assertEqual(len(self.store.list_sessions("archived")), 1)
+        m_arch = self.store.mount_session(sid, cwd=str(self.repo))
+        self.assertEqual(m_arch["status"], "archived")
+
+        res_react = self.store.save_session(
+            query=sid,
+            summary_text=summary_v1,
+            cli="antigravity",
+            cwd=str(self.repo),
+            summary_only=True,
+        )
+        self.assertTrue(res_react["reactivated"])
+        self.assertEqual(res_react["status"], "active")
+
+        # Search and tail
+        search_res = self.store.search_turns(sid, "REDACTED:OPENAI_KEY")
+        self.assertEqual(search_res["total_matches"], 1)
+        tail_res = self.store.tail_turns(sid, count=1)
+        self.assertEqual(len(tail_res["turns"]), 1)
+        self.assertEqual(tail_res["turns"][0]["role"], "assistant")
+
+    def test_cli_adapters_and_export(self) -> None:
+        rc = cli_main(["--root", str(self.store_root), "adapters"])
+        self.assertEqual(rc, 0)
+
+
+if __name__ == "__main__":
+    unittest.main()
