@@ -37,9 +37,10 @@ When calling `xsession save`:
 
 ## Command Playbook
 
-### 1. List sessions (`xsession list [--all | --archived]`)
+### 1. Help & List sessions (`xsession --help`, `xsession list [--all | --archived]`)
 Run:
 ```bash
+~/.xsession/bin/xsession --help        # show all commands and flags
 ~/.xsession/bin/xsession list          # active only (default)
 ~/.xsession/bin/xsession list --all    # active + archived
 ~/.xsession/bin/xsession list --archived
