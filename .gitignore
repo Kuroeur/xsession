@@ -1,6 +1,8 @@
 # Personal session data (never commit)
 sessions/
 index.json
+refs.json
+*.lock
 
 # Python & OS artifacts
 __pycache__/

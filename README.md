@@ -33,10 +33,13 @@ Each AI coding CLI stores its conversation history in its own directory and JSON
 ├── adapters/                    # Pluggable native-log adapters
 │   ├── antigravity.py
 │   └── codex.py
+├── hooks/                       # Optional CLI lifecycle hooks (PreInvocation=pull, Stop=push)
+│   └── antigravity.py
 ├── skill/
 │   └── SKILL.md                 # Single source of truth for the shared agent skill
 ├── tests/                       # Unit test suite
 ├── index.json                   # [gitignored] Local session registry
+├── refs.json                    # [gitignored] Active client mount pointers & pull cursors
 └── sessions/                    # [gitignored] Local per-session data
     └── <uuidv7>/
         ├── meta.json
@@ -84,8 +87,11 @@ Plain-text `xsession ...` works across every CLI via the shared `SKILL.md`. CLIs
 
 | Command | Action |
 |---|---|
-| `xsession new <name>` | Create a new session (UUIDv7) and bind this conversation's pointer to it |
-| `xsession mount <name-or-id>` | Resolve name/ID, load `summary.md` + Git drift report, and bind pointer (`load` works as alias) |
+| `xsession new <name>` | Create a new session (UUIDv7) and bind this client in `refs.json` |
+| `xsession mount <name-or-id>` | Resolve name/ID, load `summary.md` + Git drift report, and bind in `refs.json` (`load` alias) |
+| `xsession unmount` | Remove this client from `refs.json` to stop live hook sync (`detach` alias) |
+| `xsession status` | Show current mount, `head_line` cursor, and active peer clients |
+| `xsession push` / `pull` | Push local native turns into `transcript.jsonl` / pull unseen turns from peers (also invoked automatically by CLI hooks) |
 | `xsession save [name]` | Check for conflicts, capture & redact incremental native turns into `transcript.jsonl`, update `summary.md`, `meta.json`, and `index.json` |
 | `xsession list [--all \| --archived]` | List sessions from `index.json` (`active` only by default) |
 | `xsession rename <new-name>` | Rename the mounted session without changing its immutable ID |

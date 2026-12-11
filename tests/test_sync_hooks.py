@@ -1,0 +1,346 @@
+"""Unit tests for Git-style live sync (refs.json, push, pull, rewind, status, unmount) and Antigravity hook."""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+import os
+import shutil
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+XSESSION_ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(XSESSION_ROOT / "lib"))
+
+from xsession.store import SessionStore  # noqa: E402
+from xsession.sync import (  # noqa: E402
+    bind_client,
+    client_status,
+    pull_client,
+    push_client,
+    unmount_client,
+)
+
+
+def _load_agy_hook():
+    spec = importlib.util.spec_from_file_location(
+        "xsession_hook_antigravity",
+        XSESSION_ROOT / "hooks" / "antigravity.py",
+    )
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+class LiveSyncAndHookTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = Path(tempfile.mkdtemp(prefix="xsession-sync-test-"))
+        self.store_root = self.tmp / "store"
+        (self.store_root / "adapters").mkdir(parents=True)
+        shutil.copy2(
+            XSESSION_ROOT / "adapters" / "antigravity.py",
+            self.store_root / "adapters" / "antigravity.py",
+        )
+        shutil.copy2(
+            XSESSION_ROOT / "adapters" / "codex.py",
+            self.store_root / "adapters" / "codex.py",
+        )
+        self.store = SessionStore(root=self.store_root)
+        self.cwd = self.tmp / "workspace"
+        self.cwd.mkdir()
+
+        # Synthetic Antigravity brain dir
+        self.brain = self.tmp / "brain"
+        self.conv_id = "conv-agy-1"
+        self.agy_log = self.brain / self.conv_id / ".system_generated" / "logs" / "transcript_full.jsonl"
+        self.agy_log.parent.mkdir(parents=True)
+
+        # Synthetic Codex sessions dir
+        self.codex_sessions = self.tmp / "codex_sessions"
+        self.codex_thread = "019b0000-0000-7000-8000-000000000099"
+        self.codex_log = (
+            self.codex_sessions / "2026" / "12" / "11" / f"rollout-2026-12-11T10-00-00-{self.codex_thread}.jsonl"
+        )
+        self.codex_log.parent.mkdir(parents=True)
+
+        self.env_patch = patch.dict(
+            os.environ,
+            {
+                "ANTIGRAVITY_BRAIN_DIR": str(self.brain),
+                "CODEX_SESSIONS_DIR": str(self.codex_sessions),
+            },
+        )
+        self.env_patch.start()
+
+    def tearDown(self) -> None:
+        self.env_patch.stop()
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _write_agy_steps(self, steps: list[dict]) -> None:
+        self.agy_log.write_text(
+            "\n".join(json.dumps(s) for s in steps) + "\n",
+            encoding="utf-8",
+        )
+
+    def _write_codex_rows(self, rows: list[dict]) -> None:
+        header = {
+            "timestamp": "2026-12-11T10:00:00Z",
+            "ordinal": 0,
+            "type": "session_meta",
+            "payload": {"id": self.codex_thread, "cwd": str(self.cwd)},
+        }
+        self.codex_log.write_text(
+            "\n".join(json.dumps(r) for r in [header, *rows]) + "\n",
+            encoding="utf-8",
+        )
+
+    def test_two_client_push_pull_and_tool_filtering(self) -> None:
+        created = self.store.create_session("pair-session", cwd=str(self.cwd), cli="antigravity")
+        sid = created["id"]
+        bind_client(self.store, sid, "antigravity", self.conv_id)
+        bind_client(self.store, sid, "codex", self.codex_thread)
+
+        # Codex writes user + tool output + assistant
+        self._write_codex_rows(
+            [
+                {
+                    "timestamp": "2026-12-11T10:01:00Z",
+                    "ordinal": 1,
+                    "type": "response_item",
+                    "payload": {
+                        "type": "message",
+                        "role": "user",
+                        "content": [{"type": "input_text", "text": "Set batch size to 64"}],
+                    },
+                },
+                {
+                    "timestamp": "2026-12-11T10:01:02Z",
+                    "ordinal": 2,
+                    "type": "response_item",
+                    "payload": {
+                        "type": "function_call_output",
+                        "call_id": "c1",
+                        "output": "HUGE_RAW_TOOL_LOG_50KB",
+                    },
+                },
+                {
+                    "timestamp": "2026-12-11T10:01:05Z",
+                    "ordinal": 3,
+                    "type": "response_item",
+                    "payload": {
+                        "type": "message",
+                        "role": "assistant",
+                        "content": [{"type": "output_text", "text": "Updated batch size to 64 and tests pass."}],
+                    },
+                },
+            ]
+        )
+
+        pushed = push_client(self.store, "codex", self.codex_thread, cwd=str(self.cwd))
+        self.assertEqual(pushed["added"], 3)
+        self.assertEqual(pushed["rewound"], 0)
+
+        # Codex pulling should see nothing (own turns filtered out)
+        codex_pull = pull_client(self.store, "codex", self.codex_thread)
+        self.assertEqual(codex_pull["count"], 0)
+        self.assertEqual(codex_pull["text"], "")
+
+        # Status on Antigravity should show behind_lines == 3
+        st = client_status(self.store, "antigravity", self.conv_id)
+        self.assertTrue(st["mounted"])
+        self.assertEqual(st["behind_lines"], 3)
+        self.assertEqual(len(st["active_clients"]), 2)
+
+        # Antigravity pulls: gets user + assistant, skips raw tool output (which still exists in transcript.jsonl)
+        agy_pull = pull_client(self.store, "antigravity", self.conv_id)
+        self.assertEqual(agy_pull["count"], 2)
+        self.assertIn("[xsession pull | pair-session", agy_pull["text"])
+        self.assertIn("Set batch size to 64", agy_pull["text"])
+        self.assertIn("Updated batch size to 64", agy_pull["text"])
+        self.assertNotIn("HUGE_RAW_TOOL_LOG_50KB", agy_pull["text"])
+
+        # Raw tool output is still preserved losslessly on disk
+        _, _, all_turns = self.store.read_turns(sid)
+        self.assertTrue(any("HUGE_RAW_TOOL_LOG_50KB" in t.get("content", "") for t in all_turns))
+
+        # Second pull on Antigravity returns empty
+        agy_pull2 = pull_client(self.store, "antigravity", self.conv_id)
+        self.assertEqual(agy_pull2["count"], 0)
+
+        # Unmount detaches cleanly
+        um = unmount_client(self.store, "antigravity", self.conv_id)
+        self.assertTrue(um["unmounted"])
+        self.assertFalse(client_status(self.store, "antigravity", self.conv_id)["mounted"])
+
+    def test_rewind_truncation_and_peer_notice(self) -> None:
+        created = self.store.create_session("rewind-session", cwd=str(self.cwd), cli="antigravity")
+        sid = created["id"]
+        bind_client(self.store, sid, "antigravity", self.conv_id)
+        bind_client(self.store, sid, "codex", self.codex_thread)
+
+        # Antigravity pushes 2 steps
+        self._write_agy_steps(
+            [
+                {
+                    "step_index": 0,
+                    "source": "USER_EXPLICIT",
+                    "type": "USER_INPUT",
+                    "created_at": "2026-12-11T10:00:00Z",
+                    "content": "<USER_REQUEST>\nFirst prompt\n</USER_REQUEST>",
+                },
+                {
+                    "step_index": 1,
+                    "source": "MODEL",
+                    "type": "PLANNER_RESPONSE",
+                    "created_at": "2026-12-11T10:00:05Z",
+                    "content": "Wrong answer to be rewound",
+                },
+            ]
+        )
+        p1 = push_client(self.store, "antigravity", self.conv_id)
+        self.assertEqual(p1["added"], 2)
+
+        # Codex pulls and sees both
+        c1 = pull_client(self.store, "codex", self.codex_thread)
+        self.assertIn("Wrong answer to be rewound", c1["text"])
+
+        # Antigravity rewinds step 1 and writes a corrected step 1
+        self._write_agy_steps(
+            [
+                {
+                    "step_index": 0,
+                    "source": "USER_EXPLICIT",
+                    "type": "USER_INPUT",
+                    "created_at": "2026-12-11T10:00:00Z",
+                    "content": "<USER_REQUEST>\nFirst prompt\n</USER_REQUEST>",
+                },
+                {
+                    "step_index": 1,
+                    "source": "MODEL",
+                    "type": "PLANNER_RESPONSE",
+                    "created_at": "2026-12-11T10:01:00Z",
+                    "content": "Corrected answer after rewind",
+                },
+            ]
+        )
+        p2 = push_client(self.store, "antigravity", self.conv_id)
+        self.assertEqual(p2["rewound"], 1)
+        self.assertEqual(p2["added"], 1)
+
+        # Disk transcript no longer contains the rewound wrong answer
+        _, _, turns = self.store.read_turns(sid)
+        self.assertFalse(any("Wrong answer to be rewound" in t.get("content", "") for t in turns))
+        self.assertTrue(any("Corrected answer after rewind" in t.get("content", "") for t in turns))
+
+        # Codex's next pull receives the rewind notice + corrected answer
+        c2 = pull_client(self.store, "codex", self.codex_thread)
+        self.assertIn("rewound 1 turn(s)", c2["text"])
+        self.assertIn("Corrected answer after rewind", c2["text"])
+
+    def test_pull_max_chars_truncation(self) -> None:
+        created = self.store.create_session("cap-session", cwd=str(self.cwd), cli="codex")
+        sid = created["id"]
+        bind_client(self.store, sid, "codex", self.codex_thread)
+        bind_client(self.store, sid, "antigravity", self.conv_id)
+
+        self._write_codex_rows(
+            [
+                {
+                    "timestamp": "2026-12-11T10:01:00Z",
+                    "ordinal": 1,
+                    "type": "response_item",
+                    "payload": {
+                        "type": "message",
+                        "role": "user",
+                        "content": [{"type": "input_text", "text": "OLD_" + ("A" * 500)}],
+                    },
+                },
+                {
+                    "timestamp": "2026-12-11T10:02:00Z",
+                    "ordinal": 2,
+                    "type": "response_item",
+                    "payload": {
+                        "type": "message",
+                        "role": "assistant",
+                        "content": [{"type": "output_text", "text": "NEW_SHORT_REPLY"}],
+                    },
+                },
+            ]
+        )
+        push_client(self.store, "codex", self.codex_thread)
+        pulled = pull_client(self.store, "antigravity", self.conv_id, max_chars=260)
+        self.assertTrue(pulled["truncated"])
+        self.assertIn("NEW_SHORT_REPLY", pulled["text"])
+        self.assertIn("older synced turns omitted", pulled["text"])
+
+    def test_antigravity_hook_contract(self) -> None:
+        hook_mod = _load_agy_hook()
+        # Unmounted conversation returns {}
+        self.assertEqual(
+            hook_mod.handle_payload(
+                {"hookEventName": "PreInvocation", "conversationId": "unmounted-conv"},
+                store=self.store,
+            ),
+            {},
+        )
+
+        # Mount both clients
+        created = self.store.create_session("hook-session", cwd=str(self.cwd), cli="antigravity")
+        sid = created["id"]
+        bind_client(self.store, sid, "antigravity", self.conv_id)
+        bind_client(self.store, sid, "codex", self.codex_thread)
+
+        # Antigravity Stop hook pushes its transcript
+        self._write_agy_steps(
+            [
+                {
+                    "step_index": 0,
+                    "source": "USER_EXPLICIT",
+                    "type": "USER_INPUT",
+                    "created_at": "2026-12-11T10:00:00Z",
+                    "content": "<USER_REQUEST>\nHello from AGY\n</USER_REQUEST>",
+                }
+            ]
+        )
+        stop_resp = hook_mod.handle_payload(
+            {
+                "hookEventName": "Stop",
+                "conversationId": self.conv_id,
+                "cwd": str(self.cwd),
+                "transcriptPath": str(self.agy_log),
+            },
+            store=self.store,
+        )
+        self.assertEqual(stop_resp, {})
+
+        # Codex pushes a reply; Antigravity PreInvocation hook injects it
+        self._write_codex_rows(
+            [
+                {
+                    "timestamp": "2026-12-11T10:05:00Z",
+                    "ordinal": 1,
+                    "type": "response_item",
+                    "payload": {
+                        "type": "message",
+                        "role": "assistant",
+                        "content": [{"type": "output_text", "text": "Reply from Codex"}],
+                    },
+                }
+            ]
+        )
+        push_client(self.store, "codex", self.codex_thread)
+
+        pre_resp = hook_mod.handle_payload(
+            {"hookEventName": "PreInvocation", "conversationId": self.conv_id},
+            store=self.store,
+        )
+        self.assertIn("injectSteps", pre_resp)
+        injected = pre_resp["injectSteps"][0]["systemMessage"]["systemMessage"]
+        self.assertIn("Reply from Codex", injected)
+
+
+if __name__ == "__main__":
+    unittest.main()

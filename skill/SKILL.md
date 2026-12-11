@@ -47,16 +47,16 @@ Run:
 ```
 
 ### 2. Create a session (`xsession new <name>`)
-Run:
+Run (include `--native-id` whenever known so live sync activates automatically in `refs.json`):
 ```bash
-~/.xsession/bin/xsession new "<name>" --cli <cli_name> --cwd "$(pwd)" --json
+~/.xsession/bin/xsession new "<name>" --cli <cli_name> --native-id "<native_id>" --cwd "$(pwd)" --json
 ```
 Record `id` and `base_hash` from the JSON output as this conversation's mounted pointer.
 
 ### 3. Mount a session (`xsession mount <name-or-id>`, alias `load`)
-Run:
+Run (include `--cli` and `--native-id` whenever known so live hook `push`/`pull` activates automatically):
 ```bash
-~/.xsession/bin/xsession mount "<name-or-id>" --cwd "$(pwd)" --json
+~/.xsession/bin/xsession mount "<name-or-id>" --cli <cli_name> --native-id "<native_id>" --cwd "$(pwd)" --json
 ```
 - Record `id` and `base_hash` as this conversation's mounted pointer.
 - Read the returned `summary` and `git_drift`.
@@ -89,7 +89,15 @@ Run:
 ~/.xsession/bin/xsession reopen "<target>"
 ```
 
-### 6. Search, Tail, Export Transcript
+### 6. Live Sync & Status (`xsession status`, `xsession unmount`, `xsession push`, `xsession pull`)
+```bash
+~/.xsession/bin/xsession status --cli <cli_name> --native-id "<native_id>"
+~/.xsession/bin/xsession unmount --cli <cli_name> --native-id "<native_id>"   # alias: detach
+~/.xsession/bin/xsession push --cli <cli_name> --native-id "<native_id>"
+~/.xsession/bin/xsession pull --cli <cli_name> --native-id "<native_id>"
+```
+
+### 7. Search, Tail, Export Transcript
 ```bash
 ~/.xsession/bin/xsession search "<mounted_id>" "<query>" --limit 10
 ~/.xsession/bin/xsession tail "<mounted_id>" -n 10

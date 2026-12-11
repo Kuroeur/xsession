@@ -121,7 +121,21 @@ Each item in the returned list must be a dict with:
 
 ---
 
-## Step 5: Report Summary
+## Step 5 (Optional): Connect Lifecycle Hooks for Live Multi-CLI Sync (`push` / `pull`)
+
+If your CLI supports lifecycle hooks (e.g., a turn-end hook and a pre-prompt / pre-invocation hook), connect it so mounted sessions automatically `push` new turns to `transcript.jsonl` and `pull` unseen turns from other clients via `refs.json`:
+
+1. **Inspect your CLI's hook specification**: confirm where global hooks are registered, the exact event names for pre-prompt and turn-end, the `stdin` JSON payload fields (especially native session/thread ID and log path), and the `stdout` JSON schema for injecting context.
+2. **Create `~/.xsession/hooks/<cli_name>.py`** (executable, stdlib-only; reference `~/.xsession/hooks/antigravity.py`):
+   - On turn-end: call `push_client(SessionStore(), cli="<cli_name>", native_id=..., cwd=..., log_path=...)`.
+   - On pre-prompt: call `pull_client(SessionStore(), cli="<cli_name>", native_id=...)`; if `res["text"]` is non-empty, emit it using your CLI's native context-injection JSON schema, otherwise emit `{}`.
+   - **Always fail open**: wrap `main()` in `try/except`, emit `{}` on unexpected errors, and exit `0` so a hook issue never blocks the user's conversation.
+3. **Register the hook** in your CLI's global hook config (merge cleanly; never overwrite existing user hooks).
+4. **Test**: add unit tests verifying your hook's `stdin`/`stdout` JSON contract for unmounted sessions, `pull` injection, and `push` calls.
+
+---
+
+## Step 6: Report Summary
 
 Report back concisely:
 - Skill discovery/symlink path verified

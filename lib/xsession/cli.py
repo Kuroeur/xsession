@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 from pathlib import Path
 from typing import Any
@@ -11,6 +12,31 @@ from typing import Any
 from .adapter_base import discover_adapters
 from .export_md import export_turns_to_markdown
 from .store import SessionStore, XSessionError, atomic_write_text
+from .sync import (
+    DEFAULT_MAX_PULL_CHARS,
+    bind_client,
+    client_status,
+    pull_client,
+    push_client,
+    unmount_client,
+)
+
+
+def _infer_native_id(cli: str | None, explicit_id: str | None) -> str | None:
+    if explicit_id:
+        return explicit_id
+    if not cli or cli == "unknown":
+        return None
+    env_map = {
+        "antigravity": ("ANTIGRAVITY_CONVERSATION_ID",),
+        "codex": ("CODEX_THREAD_ID", "CODEX_SESSION_ID"),
+        "claude-code": ("CLAUDE_CODE_SESSION_ID",),
+    }
+    for key in env_map.get(cli, ()):
+        val = os.environ.get(key)
+        if val:
+            return val
+    return None
 
 
 def _emit(payload: Any, as_json: bool, text_formatter) -> None:
@@ -114,10 +140,32 @@ def build_parser() -> argparse.ArgumentParser:
     p_new.add_argument("name", help="Human-readable session name.")
     p_new.add_argument("--cwd", default=None, help="Working directory associated with this session.")
     p_new.add_argument("--cli", default="unknown", help="CLI name creating the session.")
+    p_new.add_argument("--native-id", default=None, help="Native CLI session ID to bind in refs.json.")
 
     p_mount = sub.add_parser("mount", aliases=["load"], help="Mount an existing session by name or ID.")
     p_mount.add_argument("target", help="Session name, ID, or unique ID prefix.")
     p_mount.add_argument("--cwd", default=None, help="Directory to check git drift against.")
+    p_mount.add_argument("--cli", default=None, help="CLI name to bind in refs.json for live sync.")
+    p_mount.add_argument("--native-id", default=None, help="Native CLI session ID to bind in refs.json.")
+
+    p_unmount = sub.add_parser("unmount", aliases=["detach"], help="Unbind this client from live sync in refs.json.")
+    p_unmount.add_argument("--cli", required=True, help="CLI name.")
+    p_unmount.add_argument("--native-id", default=None, help="Native CLI session ID.")
+
+    p_push = sub.add_parser("push", help="Push incremental native turns from this client into transcript.jsonl.")
+    p_push.add_argument("--cli", required=True, help="CLI adapter name.")
+    p_push.add_argument("--native-id", default=None, help="Native CLI session ID.")
+    p_push.add_argument("--cwd", default=None, help="Current working directory.")
+    p_push.add_argument("--log-path", default=None, help="Explicit native log path.")
+
+    p_pull = sub.add_parser("pull", help="Pull unseen turns written by other clients since head_line.")
+    p_pull.add_argument("--cli", required=True, help="CLI adapter name.")
+    p_pull.add_argument("--native-id", default=None, help="Native CLI session ID.")
+    p_pull.add_argument("--max-chars", type=int, default=DEFAULT_MAX_PULL_CHARS, help="Max characters to inject.")
+
+    p_status = sub.add_parser("status", help="Show mount and sync status for this client.")
+    p_status.add_argument("--cli", required=True, help="CLI name.")
+    p_status.add_argument("--native-id", default=None, help="Native CLI session ID.")
 
     p_save = sub.add_parser("save", help="Save summary.md and capture incremental native transcript.")
     p_save.add_argument("target", help="Session ID or name.")
@@ -175,6 +223,9 @@ def main(argv: list[str] | None = None) -> int:
         cmd = args.command
         if cmd == "new":
             res = store.create_session(name=args.name, cwd=args.cwd, cli=args.cli)
+            inferred_id = _infer_native_id(args.cli, args.native_id)
+            if args.cli and args.cli != "unknown" and inferred_id:
+                res["ref"] = bind_client(store, res["id"], args.cli, inferred_id)
             _emit(
                 res,
                 args.json,
@@ -184,7 +235,68 @@ def main(argv: list[str] | None = None) -> int:
 
         if cmd in {"mount", "load"}:
             res = store.mount_session(query=args.target, cwd=args.cwd)
+            inferred_id = _infer_native_id(args.cli, args.native_id)
+            if args.cli and args.cli != "unknown" and inferred_id:
+                res["ref"] = bind_client(store, res["id"], args.cli, inferred_id)
             _emit(res, args.json, _fmt_mount)
+            return 0
+
+        if cmd in {"unmount", "detach"}:
+            inferred_id = _infer_native_id(args.cli, args.native_id)
+            if not inferred_id:
+                raise XSessionError("Missing --native-id for unmount.")
+            res = unmount_client(store, args.cli, inferred_id)
+            _emit(
+                res,
+                args.json,
+                lambda d: f"Unmounted {d['client']}" + (f" (was {d['session_id']})" if d["unmounted"] else " (not mounted)"),
+            )
+            return 0
+
+        if cmd == "push":
+            inferred_id = _infer_native_id(args.cli, args.native_id)
+            if not inferred_id:
+                raise XSessionError("Missing --native-id for push.")
+            res = push_client(store, args.cli, inferred_id, cwd=args.cwd, log_path=args.log_path)
+            _emit(
+                res,
+                args.json,
+                lambda d: (
+                    f"Pushed {d['client']} -> {d.get('session_id', '')}: +{d['added']} turns"
+                    + (f", rewound {d['rewound']}" if d.get("rewound") else "")
+                )
+                if d.get("mounted")
+                else f"Not mounted: {d['client']}",
+            )
+            return 0
+
+        if cmd == "pull":
+            inferred_id = _infer_native_id(args.cli, args.native_id)
+            if not inferred_id:
+                raise XSessionError("Missing --native-id for pull.")
+            res = pull_client(store, args.cli, inferred_id, max_chars=args.max_chars)
+            if args.json:
+                print(json.dumps(res, indent=2, ensure_ascii=False))
+            elif res.get("text"):
+                print(res["text"])
+            return 0
+
+        if cmd == "status":
+            inferred_id = _infer_native_id(args.cli, args.native_id)
+            if not inferred_id:
+                raise XSessionError("Missing --native-id for status.")
+            res = client_status(store, args.cli, inferred_id)
+            _emit(
+                res,
+                args.json,
+                lambda d: (
+                    f"Mounted: {d['name']} ({d['session_id']})\n"
+                    f"Client: {d['client']} | Head Line: {d['head_line']}/{d['total_lines']} (behind {d['behind_lines']})\n"
+                    f"Active Clients: {', '.join(d['active_clients'])}"
+                )
+                if d.get("mounted")
+                else f"Not mounted: {d['client']}",
+            )
             return 0
 
         if cmd == "save":
