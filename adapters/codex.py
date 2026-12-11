@@ -5,15 +5,17 @@ from __future__ import annotations
 import json
 import os
 import re
-from collections.abc import Generator
+from collections.abc import Generator, Iterable, Iterator
 from contextlib import closing
+from operator import attrgetter
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 CLI_NAME = "codex"
 DESCRIPTION = "Codex CLI native transcript adapter (rollout JSONL)"
 
-_THREAD_SUFFIX = re.compile(r"-([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})$", re.I)
+_UUID = r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}"
+_ROLLOUT_SUFFIX = re.compile(rf"-(?P<thread>{_UUID})(?:_(?P<segment>{_UUID}))?$", re.I)
 _AMBIGUITY_WINDOW_SECONDS = 120
 _MESSAGE_ROLES = {
     "user": "user",
@@ -32,17 +34,21 @@ _TOOL_CALL_TYPES = {
 _TOOL_OUTPUT_TYPES = {"function_call_output", "custom_tool_call_output"}
 
 
+class _Rollout(NamedTuple):
+    path: Path
+    thread_id: str | None
+    segment_id: str | None
+    cwd: str | None
+    started_at: str
+    mtime: float
+
+
 def _sessions_dir() -> Path:
     override = os.environ.get("CODEX_SESSIONS_DIR")
     if override:
         return Path(override).expanduser().resolve()
     codex_home = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex").expanduser()
     return (codex_home / "sessions").resolve()
-
-
-def _filename_thread_id(path: Path) -> str | None:
-    match = _THREAD_SUFFIX.search(path.stem)
-    return match[1].lower() if match else None
 
 
 def _records(log_path: Path) -> Generator[tuple[int, dict[str, Any], dict[str, Any]], None, None]:
@@ -56,79 +62,93 @@ def _records(log_path: Path) -> Generator[tuple[int, dict[str, Any], dict[str, A
                 yield line_number, record, payload
 
 
-def _session_meta(log_path: Path) -> dict[str, Any]:
-    # Codex writes the session header as the first record in a rollout.
-    with closing(_records(log_path)) as records:
+def _read_rollout(path: Path) -> _Rollout:
+    with closing(_records(path)) as records:
         first = next(records, None)
+    header = {}
+    started_at = ""
     if first is not None and first[1].get("type") == "session_meta":
-        return first[2]
-    return {}
+        header = first[2]
+        timestamp = first[1].get("timestamp")
+        if isinstance(timestamp, str):
+            started_at = timestamp
+
+    filename = _ROLLOUT_SUFFIX.search(path.stem)
+    thread_id = header.get("id")
+    if not isinstance(thread_id, str) or not thread_id:
+        thread_id = filename["thread"] if filename else None
+    segment_id = filename["segment"] if filename else None
+    cwd = header.get("cwd")
+    return _Rollout(
+        path, thread_id.lower() if thread_id else None, segment_id,
+        cwd if isinstance(cwd, str) and cwd else None, started_at, path.stat().st_mtime,
+    )
+
+
+def _rollouts(paths: Iterable[Path]) -> Iterator[_Rollout]:
+    for path in paths:
+        try:
+            if path.is_file():
+                yield _read_rollout(path)
+        except OSError:
+            continue
+
+
+def _matches_cwd(rollout: _Rollout, wanted_cwd: Path) -> bool:
+    try:
+        return rollout.cwd is not None and Path(rollout.cwd).resolve() == wanted_cwd
+    except (OSError, RuntimeError, ValueError):
+        return False
 
 
 def detect_log(
     cwd: str,
     native_session_id: str | None = None,
 ) -> tuple[Path | None, str | None, str | None]:
-    """Locate the active Codex rollout and return its thread ID."""
+    """Locate the latest active segment of a Codex thread."""
     root = _sessions_dir()
     if not root.is_dir():
         return None, None, f"Codex sessions directory not found: {root}"
 
-    thread_id = (
+    requested_id = (
         native_session_id
         or os.environ.get("CODEX_THREAD_ID")
         or os.environ.get("CODEX_SESSION_ID")
     )
-    if thread_id:
-        thread_id = thread_id.lower()
-        matches = [
-            path for path in root.rglob("rollout-*.jsonl")
-            if _filename_thread_id(path) == thread_id and path.is_file()
-        ]
-        if len(matches) == 1:
-            return matches[0], thread_id, None
-        if matches:
-            return None, None, f"Multiple Codex rollouts found for thread '{thread_id}'; pass --log-path"
-        return None, None, f"Codex rollout not found for thread '{thread_id}' under {root}"
-
-    wanted_cwd = Path(cwd).expanduser().resolve() if cwd else None
-    candidates: list[tuple[float, Path, str]] = []
-    for path in root.rglob("rollout-*.jsonl"):
-        try:
-            header = _session_meta(path)
-            if not header:
-                continue
-            log_cwd = header.get("cwd")
-            if wanted_cwd is not None and (
-                not isinstance(log_cwd, str)
-                or not log_cwd
-                or Path(log_cwd).resolve() != wanted_cwd
-            ):
-                continue
-            native_id = header.get("id") or _filename_thread_id(path)
-            if isinstance(native_id, str) and native_id:
-                candidates.append((path.stat().st_mtime, path, native_id))
-        except (OSError, RuntimeError, ValueError):
+    if requested_id:
+        requested_id = requested_id.lower()
+    wanted_cwd = Path(cwd).expanduser().resolve() if cwd and not requested_id else None
+    latest_by_thread: dict[str, _Rollout] = {}
+    activity_order = attrgetter("mtime", "started_at", "path")
+    for rollout in _rollouts(root.rglob("rollout-*.jsonl")):
+        thread_id = rollout.thread_id
+        if thread_id is None or (requested_id and thread_id != requested_id):
             continue
+        previous = latest_by_thread.get(thread_id)
+        if previous is None or activity_order(rollout) > activity_order(previous):
+            latest_by_thread[thread_id] = rollout
 
+    candidates = sorted(
+        (rollout for rollout in latest_by_thread.values()
+         if wanted_cwd is None or _matches_cwd(rollout, wanted_cwd)),
+        key=activity_order,
+        reverse=True,
+    )
     if not candidates:
+        if requested_id:
+            return None, None, f"Codex rollout not found for thread '{requested_id}' under {root}"
         location = f" for cwd '{wanted_cwd}'" if wanted_cwd is not None else ""
         return None, None, f"No Codex rollouts found{location} under {root}"
 
-    candidates.sort(key=lambda candidate: candidate[0], reverse=True)
-    newest_mtime, newest_path, newest_id = candidates[0]
-    if (
-        len(candidates) > 1
-        and newest_mtime - candidates[1][0] <= _AMBIGUITY_WINDOW_SECONDS
-    ):
-        second_id = candidates[1][2]
+    newest = candidates[0]
+    if len(candidates) > 1 and newest.mtime - candidates[1].mtime <= _AMBIGUITY_WINDOW_SECONDS:
         return (
             None,
             None,
-            f"Multiple recently active Codex sessions found ({newest_id}, {second_id}); "
-            "pass --native-id or --log-path",
+            f"Multiple recently active Codex sessions found "
+            f"({newest.thread_id}, {candidates[1].thread_id}); pass --native-id or --log-path",
         )
-    return newest_path, newest_id, None
+    return newest.path, newest.thread_id, None
 
 
 def _text_content(content: Any) -> str:
@@ -143,17 +163,54 @@ def _text_content(content: Any) -> str:
     return ""
 
 
+def _thread_rollouts(anchor: _Rollout) -> list[_Rollout]:
+    if anchor.thread_id is None:
+        return [anchor]
+
+    root = _sessions_dir()
+    directory = anchor.path.parent
+    if anchor.path.is_relative_to(root):
+        paths = root.rglob("rollout-*.jsonl")
+    elif re.fullmatch(r"\d{4}/\d{2}/\d{2}", "/".join(directory.parts[-3:])):
+        # An explicit --log-path can refer to another Codex sessions tree.
+        paths = directory.parents[2].rglob("rollout-*.jsonl")
+    else:
+        paths = directory.glob("rollout-*.jsonl")
+
+    rollouts = [anchor]
+    rollouts.extend(
+        rollout for rollout in _rollouts(paths)
+        if rollout.path != anchor.path and rollout.thread_id == anchor.thread_id
+    )
+    return sorted(rollouts, key=lambda rollout: (rollout.started_at, rollout.path))
+
+
 def parse_turns(log_path: Path, native_id: str | None = None) -> list[dict[str, Any]]:
-    """Normalize Codex response items into xsession transcript turns."""
-    thread_id = native_id
-    model = None
+    """Parse all available segments of a Codex thread in rollout start order."""
+    anchor = _read_rollout(log_path.resolve())
+    thread_id = native_id.lower() if native_id else anchor.thread_id or log_path.stem
+    rollouts = _thread_rollouts(anchor) if thread_id == anchor.thread_id else [anchor]
+
     turns: list[dict[str, Any]] = []
+    has_base_rollout = False
+    for rollout in rollouts:
+        segment_id = rollout.segment_id
+        if segment_id is None:
+            if has_base_rollout:
+                segment_id = rollout.path.stem
+            has_base_rollout = True
+        prefix = f"{CLI_NAME}:{thread_id}:"
+        if segment_id:
+            # Continued rollouts can reuse ordinals from older segments.
+            prefix += f"{segment_id}/"
+        turns.extend(_parse_rollout(rollout.path, prefix))
+    return turns
+
+
+def _parse_rollout(log_path: Path, turn_id_prefix: str) -> Iterator[dict[str, Any]]:
+    model = None
     for line_number, record, payload in _records(log_path):
         record_type = record.get("type")
-        if record_type == "session_meta" and thread_id is None:
-            header_id = payload.get("id")
-            if isinstance(header_id, str) and header_id:
-                thread_id = header_id
         if record_type == "turn_context":
             model = payload.get("model")
         # Event messages can mirror response items. Read the response items once.
@@ -187,19 +244,15 @@ def parse_turns(log_path: Path, native_id: str | None = None) -> list[dict[str, 
         else:
             continue
 
-        if thread_id is None:
-            thread_id = _filename_thread_id(log_path) or log_path.stem
         if role == "assistant" and isinstance(model, str) and model:
             meta["model"] = model
         ordinal = record.get("ordinal")
         sequence = str(ordinal) if type(ordinal) is int else f"line-{line_number}"
-        turns.append({
-            "turn_id": f"{CLI_NAME}:{thread_id}:{sequence}",
+        yield {
+            "turn_id": f"{turn_id_prefix}{sequence}",
             "ts": record.get("timestamp") or "",
             "cli": CLI_NAME,
             "role": role,
             "content": content,
             "meta": meta,
-        })
-
-    return turns
+        }

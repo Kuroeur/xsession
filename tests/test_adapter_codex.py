@@ -20,6 +20,8 @@ from xsession.store import SessionStore
 THREAD = "019b0000-0000-7000-8000-000000000001"
 OTHER_THREAD = "019b0000-0000-7000-8000-000000000002"
 THIRD_THREAD = "019b0000-0000-7000-8000-000000000003"
+SEGMENT_2 = "019b0000-0000-7000-8000-000000000004"
+SEGMENT_3 = "019b0000-0000-7000-8000-000000000005"
 TIMESTAMP = "2026-12-11T03:00:00.123Z"
 
 
@@ -50,11 +52,15 @@ class CodexAdapterTests(unittest.TestCase):
             env.pop(key, None)
         self.adapter = discover_adapters(XSESSION_ROOT / "adapters")["codex"]
 
-    def write_rollout(self, thread, *rows, cwd=None, mtime=None):
-        log_dir = self.sessions / "2026" / "12" / "11"
+    def write_rollout(self, thread, *rows, cwd=None, mtime=None, day=11, segment=None,
+                      session_id=None):
+        log_dir = self.sessions / "2026" / "12" / f"{day:02}"
         log_dir.mkdir(parents=True, exist_ok=True)
-        path = log_dir / f"rollout-2026-12-11T03-00-00-{thread}.jsonl"
-        header = record("session_meta", 0, id=thread, cwd=str(cwd or self.cwd))
+        suffix = f"_{segment}" if segment else ""
+        path = log_dir / f"rollout-2026-12-{day:02}T03-00-00-{thread}{suffix}.jsonl"
+        header = record("session_meta", 0, id=thread, cwd=str(cwd or self.cwd),
+                        session_id=session_id or thread)
+        header["timestamp"] = f"2026-12-{day:02}T03:00:00.000Z"
         self.append_records(path, header, *rows)
         if mtime is not None:
             os.utime(path, (mtime, mtime))
@@ -119,6 +125,72 @@ class CodexAdapterTests(unittest.TestCase):
                 self.assertIsNone(thread)
                 self.assertIn("Multiple recently active Codex sessions found", error)
                 self.assertIn("pass --native-id or --log-path", error)
+
+    def test_detect_log_groups_segments_before_checking_distinct_threads(self):
+        self.write_rollout(THREAD, mtime=1_000)
+        latest = self.write_rollout(THREAD, day=12, segment=SEGMENT_2, mtime=1_001)
+        other = self.write_rollout(OTHER_THREAD, mtime=880, session_id=THREAD)
+        self.assertEqual(self.adapter.detect_log(str(self.cwd)), (latest, THREAD, None))
+        self.assertEqual(self.adapter.detect_log("", THREAD), (latest, THREAD, None))
+        with patch.dict(os.environ, CODEX_THREAD_ID=THREAD):
+            self.assertEqual(self.adapter.detect_log(""), (latest, THREAD, None))
+        os.utime(other, (1_001, 1_001))
+        path, thread, error = self.adapter.detect_log(str(self.cwd))
+        self.assertIsNone(path)
+        self.assertIsNone(thread)
+        self.assertIn("Multiple recently active Codex sessions found", error)
+        self.assertIn(OTHER_THREAD, error)
+
+    def test_heuristic_uses_workspace_of_latest_segment(self):
+        self.write_rollout(THREAD, mtime=1_000)
+        moved_cwd = self.temp / "different-workspace"
+        latest = self.write_rollout(
+            THREAD, day=12, segment=SEGMENT_2, mtime=1_002, cwd=moved_cwd,
+        )
+        other = self.write_rollout(OTHER_THREAD, mtime=1_001)
+        self.assertEqual(self.adapter.detect_log(str(self.cwd)), (other, OTHER_THREAD, None))
+        self.assertEqual(self.adapter.detect_log(str(moved_cwd)), (latest, THREAD, None))
+        self.assertEqual(self.adapter.detect_log(str(self.cwd), THREAD), (latest, THREAD, None))
+
+    def test_thread_is_detected_when_only_continuations_are_present(self):
+        first = self.write_rollout(THREAD, message("user", "First", 3),
+                                   segment=SEGMENT_2, mtime=1_000)
+        second = self.write_rollout(THREAD, message("assistant", "Second", 3),
+                                    day=12, segment=SEGMENT_3, mtime=1_001)
+        self.assertEqual(self.adapter.detect_log("", THREAD), (second, THREAD, None))
+        turns = self.adapter.parse_turns(first)
+        self.assertEqual([turn["content"] for turn in turns], ["First", "Second"])
+        self.assertEqual(len({turn["turn_id"] for turn in turns}), 2)
+
+    def test_parse_rollovers_in_start_order_and_preserve_ids_on_append(self):
+        first = self.write_rollout(
+            THREAD, message("user", "One", 3), message("assistant", "Two"), mtime=1_000,
+        )
+        before = self.adapter.parse_turns(first)
+        self.assertEqual([turn["turn_id"] for turn in before],
+                         [f"codex:{THREAD}:3", f"codex:{THREAD}:line-3"])
+        latest = self.write_rollout(
+            THREAD, message("user", "Three", 3), message("assistant", "Four"),
+            day=12, segment=SEGMENT_2, mtime=900,
+        )
+        turns = self.adapter.parse_turns(latest)
+        self.assertEqual(turns, self.adapter.parse_turns(first, THREAD))
+        self.assertEqual(turns[:2], before)
+        self.assertEqual([turn["content"] for turn in turns], ["One", "Two", "Three", "Four"])
+        self.assertEqual(len({turn["turn_id"] for turn in turns}), 4)
+        self.append_records(latest, message("assistant", "Five", 4))
+        grown = self.adapter.parse_turns(latest)
+        self.assertEqual(grown[:-1], turns)
+        self.assertEqual(grown[-1]["content"], "Five")
+
+    def test_parse_explicit_path_outside_configured_session_root(self):
+        first = self.write_rollout(THREAD, message("user", "First", 1))
+        second = self.write_rollout(THREAD, message("assistant", "Second", 1),
+                                    day=12, segment=SEGMENT_2)
+        with patch.dict(os.environ, CODEX_SESSIONS_DIR=str(self.temp / "elsewhere")):
+            turns = self.adapter.parse_turns(first)
+            self.assertEqual(turns, self.adapter.parse_turns(second))
+        self.assertEqual([turn["content"] for turn in turns], ["First", "Second"])
 
     def test_normalizes_text_context_and_tool_records(self):
         path = self.write_rollout(
@@ -195,12 +267,23 @@ class CodexAdapterTests(unittest.TestCase):
         appended = store.save_session(
             **save_args, native_id=THREAD, base_hash=repeat["base_hash"],
         )
+        continuation = self.write_rollout(THREAD, message("user", "Again", 1),
+                                          day=12, segment=SEGMENT_2)
+        resumed = store.save_session(
+            **save_args, native_id=THREAD, base_hash=appended["base_hash"],
+        )
+        replay = store.save_session(
+            **save_args, log_path=str(path), base_hash=resumed["base_hash"],
+        )
 
-        self.assertEqual([result["added_turns"] for result in (first, repeat, appended)], [1, 0, 1])
-        self.assertEqual(appended["total_turns"], 2)
-        self.assertEqual(appended["transcript_source"], str(path))
+        self.assertEqual(
+            [result["added_turns"] for result in (first, repeat, appended, resumed, replay)],
+            [1, 0, 1, 1, 0],
+        )
+        self.assertEqual(replay["total_turns"], 3)
+        self.assertEqual(resumed["transcript_source"], str(continuation))
         _, _, turns = store.read_turns(created["id"])
-        self.assertEqual([turn["content"] for turn in turns], ["Hello", "Hi!"])
+        self.assertEqual([turn["content"] for turn in turns], ["Hello", "Hi!", "Again"])
 
 
 if __name__ == "__main__":
