@@ -97,9 +97,15 @@ def _clean_user_content(raw: str) -> str:
 
 
 def parse_turns(log_path: Path, native_id: str | None = None) -> list[dict[str, Any]]:
-    """Parse Antigravity transcript JSONL into normalized xsession turns."""
+    """Parse Antigravity transcript JSONL into normalized xsession turns.
+
+    Antigravity transcripts are append-only: when the user rewinds, new steps are
+    appended with a reset step_index rather than truncating earlier lines. Discard
+    any prior steps with step_index >= the newly appended step_index so only the
+    active linear timeline is returned.
+    """
     conv_id = native_id or log_path.parent.parent.parent.name
-    turns: list[dict[str, Any]] = []
+    active_turns: list[tuple[int | None, dict[str, Any]]] = []
 
     with log_path.open("r", encoding="utf-8") as fh:
         for line_idx, raw_line in enumerate(fh):
@@ -111,7 +117,18 @@ def parse_turns(log_path: Path, native_id: str | None = None) -> list[dict[str, 
             except json.JSONDecodeError:
                 continue
 
-            step_idx = rec.get("step_index", line_idx)
+            raw_step_idx = rec.get("step_index")
+            step_int = raw_step_idx if type(raw_step_idx) is int else None
+            step_idx = step_int if step_int is not None else line_idx
+
+            # If step_index went backwards or repeated, Antigravity rewound to this index.
+            if step_int is not None and active_turns:
+                active_turns = [
+                    (prev_idx, prev_turn)
+                    for prev_idx, prev_turn in active_turns
+                    if prev_idx is None or prev_idx < step_int
+                ]
+
             source = str(rec.get("source", ""))
             rtype = str(rec.get("type", ""))
             ts = str(rec.get("created_at", ""))
@@ -143,18 +160,21 @@ def parse_turns(log_path: Path, native_id: str | None = None) -> list[dict[str, 
                 role = "system"
                 content = raw_content.strip()
 
-            turns.append(
-                {
-                    "turn_id": f"antigravity:{conv_id}:{step_idx}",
-                    "ts": ts,
-                    "cli": CLI_NAME,
-                    "role": role,
-                    "content": content,
-                    "meta": meta,
-                }
+            active_turns.append(
+                (
+                    step_int,
+                    {
+                        "turn_id": f"antigravity:{conv_id}:{step_idx}",
+                        "ts": ts,
+                        "cli": CLI_NAME,
+                        "role": role,
+                        "content": content,
+                        "meta": meta,
+                    },
+                )
             )
 
-    return turns
+    return [turn for _, turn in active_turns]
 
 
 def _extract_agy_json(stdout_text: str) -> tuple[str, str, str | None, list[dict[str, Any]]]:

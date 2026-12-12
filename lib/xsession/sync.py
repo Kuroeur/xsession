@@ -223,7 +223,6 @@ def push_client(
 
         raw_turns = adapter.parse_turns(resolved_log, native_id=resolved_native_id)
         redaction_count = 0
-        normalized_turns: list[dict[str, Any]] = []
         new_by_id: dict[str, dict[str, Any]] = {}
         for turn in raw_turns:
             tid = str(turn.get("turn_id", ""))
@@ -232,8 +231,11 @@ def push_client(
             redacted_turn, cnt = _redact_obj(turn)
             redaction_count += cnt
             redacted_turn["client"] = client_key
-            normalized_turns.append(redacted_turn)
+            # If an adapter emits duplicate turn_ids, keep only the latest occurrence.
+            if tid in new_by_id:
+                del new_by_id[tid]
             new_by_id[tid] = redacted_turn
+        normalized_turns = list(new_by_id.values())
 
         tpath = sdir / "transcript.jsonl"
         existing = _read_transcript_lines(tpath)

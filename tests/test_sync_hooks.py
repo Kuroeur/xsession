@@ -240,6 +240,80 @@ class LiveSyncAndHookTests(unittest.TestCase):
         self.assertIn("rewound 1 turn(s)", c2["text"])
         self.assertIn("Corrected answer after rewind", c2["text"])
 
+    def test_antigravity_append_only_rewind_discards_old_branch(self) -> None:
+        created = self.store.create_session("agy-append-rewind", cwd=str(self.cwd), cli="antigravity")
+        sid = created["id"]
+        bind_client(self.store, sid, "antigravity", self.conv_id)
+
+        # Initial timeline: steps 0, 1, 2, 3
+        initial_steps = [
+            {
+                "step_index": 0,
+                "source": "USER_EXPLICIT",
+                "type": "USER_INPUT",
+                "created_at": "2026-12-12T16:00:00Z",
+                "content": "<USER_REQUEST>\nBase prompt\n</USER_REQUEST>",
+            },
+            {
+                "step_index": 1,
+                "source": "USER_EXPLICIT",
+                "type": "USER_INPUT",
+                "created_at": "2026-12-12T16:11:00Z",
+                "content": "<USER_REQUEST>\nOld rewound question\n</USER_REQUEST>",
+            },
+            {
+                "step_index": 2,
+                "source": "MODEL",
+                "type": "PLANNER_RESPONSE",
+                "created_at": "2026-12-12T16:11:05Z",
+                "content": "Old rewound reply",
+            },
+            {
+                "step_index": 3,
+                "source": "MODEL",
+                "type": "PLANNER_RESPONSE",
+                "created_at": "2026-12-12T16:11:10Z",
+                "content": "Old trailing step 3",
+            },
+        ]
+        self._write_agy_steps(initial_steps)
+        p1 = push_client(self.store, "antigravity", self.conv_id)
+        self.assertEqual(p1["added"], 4)
+
+        # Antigravity appends new steps 1 & 2 WITHOUT deleting old lines 1, 2, 3 from disk
+        appended_after_rewind = initial_steps + [
+            {
+                "step_index": 1,
+                "source": "USER_EXPLICIT",
+                "type": "USER_INPUT",
+                "created_at": "2026-12-12T16:18:00Z",
+                "content": "<USER_REQUEST>\nNew replacement question\n</USER_REQUEST>",
+            },
+            {
+                "step_index": 2,
+                "source": "MODEL",
+                "type": "PLANNER_RESPONSE",
+                "created_at": "2026-12-12T16:18:05Z",
+                "content": "New replacement reply",
+            },
+        ]
+        self._write_agy_steps(appended_after_rewind)
+        p2 = push_client(self.store, "antigravity", self.conv_id)
+        self.assertEqual(p2["rewound"], 3)
+        self.assertEqual(p2["added"], 2)
+
+        _, _, turns = self.store.read_turns(sid)
+        contents = [t.get("content", "") for t in turns]
+        self.assertIn("Base prompt", contents)
+        self.assertIn("New replacement question", contents)
+        self.assertIn("New replacement reply", contents)
+        self.assertNotIn("Old rewound question", contents)
+        self.assertNotIn("Old rewound reply", contents)
+        self.assertNotIn("Old trailing step 3", contents)
+        # Ensure step 1 & 2 appear only once (no duplicate turn_ids)
+        tids = [t.get("turn_id") for t in turns if t.get("role") != "system"]
+        self.assertEqual(len(tids), len(set(tids)))
+
     def test_pull_max_chars_truncation(self) -> None:
         created = self.store.create_session("cap-session", cwd=str(self.cwd), cli="codex")
         sid = created["id"]

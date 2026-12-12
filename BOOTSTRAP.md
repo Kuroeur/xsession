@@ -99,6 +99,7 @@ Each item in the returned list must be a dict with:
 ```
 
 - `turn_id` **must be stable** across repeated parses of the same growing log file so `xsession save` deduplicates cleanly.
+- **Append-only rewind handling**: If the CLI records rewinds/rollbacks by appending new turns with reset sequence/step indices (or rollback markers) instead of physically truncating the native log, `parse_turns` must discard superseded turns so it returns **only the active linear timeline**.
 - Do **not** skip user/assistant text; keep tool calls in `meta.tool_calls` when present. Secret redaction is handled automatically by `xsession` core.
 
 ---
