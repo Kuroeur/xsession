@@ -97,7 +97,24 @@ Run (include `--cli` and `--native-id` whenever known so live hook `push`/`pull`
 ~/.xsession/bin/xsession pull --cli <cli_name> --native-id "<native_id>"
 ```
 
-### 7. Search, Tail, Export Transcript
+### 7. Cross-CLI Delegation (`xsession delegate`)
+When the user asks to delegate a subtask within the mounted session to another CLI (e.g., "ask Codex to review this diff" or "have Antigravity fix this test"):
+- Default is **read-only** (omit `--write` for reviews, investigations, or ambiguous requests).
+- Pass `--write` **only** when the user explicitly asks the target CLI to edit files or apply fixes.
+- Omit `--model` and `--effort` unless the user explicitly requests overrides (inherits target CLI global defaults).
+- Run:
+```bash
+~/.xsession/bin/xsession delegate "<mounted_id>" \
+  --to <target_cli> \
+  --task "<clear task instructions>" \
+  --from-cli <current_cli> \
+  --from-native-id "<current_native_id>" \
+  [--write] [--model "<model>"] [--effort "<level>"] [--idle-timeout <sec>] \
+  --cwd "$(pwd)" --json
+```
+Report back the target CLI's actual `model`, `elapsed_s`, `ephemeral` status, and reply.
+
+### 8. Search, Tail, Export Transcript
 ```bash
 ~/.xsession/bin/xsession search "<mounted_id>" "<query>" --limit 10
 ~/.xsession/bin/xsession tail "<mounted_id>" -n 10

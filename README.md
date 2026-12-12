@@ -92,6 +92,7 @@ Plain-text `xsession ...` works across every CLI via the shared `SKILL.md`. CLIs
 | `xsession unmount` | Remove this client from `refs.json` to stop live hook sync (`detach` alias) |
 | `xsession status` | Show current mount, `head_line` cursor, and active peer clients |
 | `xsession push` / `pull` | Push local native turns into `transcript.jsonl` / pull unseen turns from peers (also invoked automatically by CLI hooks) |
+| `xsession delegate` | Delegate a subtask within the same `xsession` to another CLI (`--to <cli> --task "..."`, read-only by default, `--write` for edits) |
 | `xsession save [name]` | Check for conflicts, capture & redact incremental native turns into `transcript.jsonl`, update `summary.md`, `meta.json`, and `index.json` |
 | `xsession list [--all \| --archived]` | List sessions from `index.json` (`active` only by default) |
 | `xsession rename <new-name>` | Rename the mounted session without changing its immutable ID |

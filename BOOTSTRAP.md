@@ -135,7 +135,48 @@ If your CLI supports lifecycle hooks (e.g., a turn-end hook and a pre-prompt / p
 
 ---
 
-## Step 6: Report Summary
+## Step 6 (Optional): Same-Session Cross-CLI Delegation (`run_delegate`)
+
+To allow other CLIs to delegate a subtask to your CLI within the same `xsession` (`xsession delegate --to <cli> --task "..."`), add an optional `run_delegate` function to `~/.xsession/adapters/<cli_name>.py` (reference `~/.xsession/adapters/antigravity.py`):
+
+### Required Signature & Return Schema
+
+```python
+def run_delegate(
+    *,
+    prompt: str,
+    cwd: str,
+    model: str | None = None,
+    effort: str | None = None,
+    read_only: bool = True,
+    idle_timeout: float = 0.0,
+) -> dict[str, Any]:
+    """Run a non-interactive delegated task and return normalized results."""
+```
+
+Return dict fields:
+- `content` (`str`): final text reply from the CLI
+- `model` (`str`): actual model name used (empty string if unknown)
+- `tool_calls` (`list[dict]`): optional list of tool calls made
+- `exit_code` (`int`): subprocess exit code
+- `timed_out` (`bool`): whether idle timeout fired
+- `stderr` (`str`): captured stderr for diagnostics
+- `elapsed_s` (`float`): wall-clock duration in seconds
+- `ephemeral` (`bool`): `True` if no temporary session file remains on disk
+
+### Mandatory Delegation Rules
+
+1. **Reuse `run_managed_subprocess`**: Import `run_managed_subprocess` from `xsession.delegate` so every delegated CLI automatically gets process-group cleanup, Linux `PR_SET_PDEATHSIG` orphan protection, 15s progress heartbeats, `XSESSION_DELEGATE_DEPTH=1` recursion guard, and optional `idle_timeout`.
+2. **Respect `read_only`**: Map `read_only=True` to your CLI's read-only/plan sandbox mode, and `read_only=False` to workspace-write mode. Do not hardcode model/effort when `None` (inherit the CLI's own global defaults).
+3. **3-Tier Ephemeral Execution (avoid history clutter)**:
+   - **Preferred**: Enable the CLI's native ephemeral / no-persistence flag (e.g., `--ephemeral`, `--no-session-persistence`) so no temporary session is written to disk (`"ephemeral": True`).
+   - **Fallback**: If no native ephemeral flag exists but the CLI provides a non-interactive delete/clean command for a specific session ID, capture the temporary ID from the run output and delete **only that exact ID** in a `finally` block (`"ephemeral": True` if cleanup succeeds).
+   - **Last resort**: If neither is available, skip cleanup and return `"ephemeral": False`.
+4. **Testability**: Support an env-var override for the CLI executable (e.g., `CODEX_BIN`, `AGY_BIN`, `CLAUDE_BIN`) and add unit tests verifying flag construction, JSON parsing, and ephemeral cleanup using a stub script in `/tmp`.
+
+---
+
+## Step 7: Report Summary
 
 Report back concisely:
 - Skill discovery/symlink path verified

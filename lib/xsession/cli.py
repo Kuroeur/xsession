@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from .adapter_base import discover_adapters
+from .delegate import delegate_task
 from .export_md import export_turns_to_markdown
 from .store import SessionStore, XSessionError, atomic_write_text
 from .sync import (
@@ -167,6 +168,18 @@ def build_parser() -> argparse.ArgumentParser:
     p_status.add_argument("--cli", required=True, help="CLI name.")
     p_status.add_argument("--native-id", default=None, help="Native CLI session ID.")
 
+    p_delegate = sub.add_parser("delegate", help="Delegate a subtask to another CLI within this xsession.")
+    p_delegate.add_argument("target", help="Session ID or name.")
+    p_delegate.add_argument("--to", required=True, dest="to_cli", help="Target CLI adapter (e.g. codex, antigravity).")
+    p_delegate.add_argument("--task", required=True, help="Task instructions for the delegated CLI.")
+    p_delegate.add_argument("--from-cli", default=None, help="Caller CLI name (for pre-push & cursor update).")
+    p_delegate.add_argument("--from-native-id", default=None, help="Caller native session ID.")
+    p_delegate.add_argument("--model", default=None, help="Optional model override.")
+    p_delegate.add_argument("--effort", default=None, help="Optional reasoning effort override.")
+    p_delegate.add_argument("--write", action="store_true", help="Allow target CLI to modify workspace files (default: read-only).")
+    p_delegate.add_argument("--idle-timeout", type=float, default=0.0, help="Abort after N seconds with no output (0 = disabled).")
+    p_delegate.add_argument("--cwd", default=None, help="Working directory for the delegated run.")
+
     p_save = sub.add_parser("save", help="Save summary.md and capture incremental native transcript.")
     p_save.add_argument("target", help="Session ID or name.")
     p_save.add_argument("--summary-file", required=True, help="Path to updated summary.md file (or '-' for stdin).")
@@ -299,6 +312,33 @@ def main(argv: list[str] | None = None) -> int:
             )
             return 0
 
+        if cmd == "delegate":
+            caller_id = _infer_native_id(args.from_cli, args.from_native_id)
+            res = delegate_task(
+                store,
+                target_session=args.target,
+                to_cli=args.to_cli,
+                task=args.task,
+                cwd=args.cwd,
+                from_cli=args.from_cli,
+                from_native_id=caller_id,
+                model=args.model,
+                effort=args.effort,
+                write=args.write,
+                idle_timeout=args.idle_timeout,
+            )
+            _emit(
+                res,
+                args.json,
+                lambda d: (
+                    f"Delegated to {d['to_cli']} (model={d['model'] or 'default'}, "
+                    f"mode={'read-only' if d['read_only'] else 'write'}, "
+                    f"ephemeral={d['ephemeral']}, elapsed={d['elapsed_s']}s)\n\n"
+                    f"{d['content']}"
+                ),
+            )
+            return 0
+
         if cmd == "save":
             if args.summary_file == "-":
                 summary_text = sys.stdin.read()
@@ -380,14 +420,21 @@ def main(argv: list[str] | None = None) -> int:
         if cmd == "adapters":
             adapters = discover_adapters(store.adapters_dir)
             payload = [
-                {"cli_name": a.cli_name, "path": str(a.path), "description": a.description}
+                {
+                    "cli_name": a.cli_name,
+                    "path": str(a.path),
+                    "description": a.description,
+                    "delegate": a.run_delegate is not None,
+                }
                 for a in adapters.values()
             ]
             _emit(
                 payload,
                 args.json,
                 lambda items: "\n".join(
-                    f"- {a['cli_name']}: {a['path']}" + (f" ({a['description']})" if a["description"] else "")
+                    f"- {a['cli_name']}: {a['path']}"
+                    + (f" ({a['description']})" if a["description"] else "")
+                    + (" [delegate: yes]" if a["delegate"] else " [delegate: no]")
                     for a in items
                 )
                 or "(no adapters installed)",

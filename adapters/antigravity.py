@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import subprocess
 import time
 from pathlib import Path
 from typing import Any
@@ -154,3 +155,136 @@ def parse_turns(log_path: Path, native_id: str | None = None) -> list[dict[str, 
             )
 
     return turns
+
+
+def _extract_agy_json(stdout_text: str) -> tuple[str, str, str | None, list[dict[str, Any]]]:
+    """Parse agy -p --output-format json output.
+
+    Returns (content, model, conversation_id, tool_calls).
+    """
+    text = stdout_text.strip()
+    if not text:
+        return "", "", None, []
+
+    objs: list[dict[str, Any]] = []
+    try:
+        parsed = json.loads(text)
+        if isinstance(parsed, dict):
+            objs.append(parsed)
+    except json.JSONDecodeError:
+        for line in text.splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                item = json.loads(line)
+                if isinstance(item, dict):
+                    objs.append(item)
+            except json.JSONDecodeError:
+                continue
+
+    if not objs:
+        return text, "", None, []
+
+    content = ""
+    model = ""
+    conv_id: str | None = None
+    tool_calls: list[dict[str, Any]] = []
+
+    for obj in objs:
+        for cid_key in ("conversation_id", "conversationId", "session_id", "sessionId"):
+            val = obj.get(cid_key)
+            if isinstance(val, str) and val.strip():
+                conv_id = val.strip()
+                break
+        mval = obj.get("model") or obj.get("modelName")
+        if isinstance(mval, str) and mval.strip():
+            model = mval.strip()
+        for text_key in ("result", "response", "content", "text", "output"):
+            tval = obj.get(text_key)
+            if isinstance(tval, str) and tval.strip():
+                content = tval.strip()
+                break
+        tcs = obj.get("tool_calls") or obj.get("toolCalls")
+        if isinstance(tcs, list):
+            tool_calls.extend(tc for tc in tcs if isinstance(tc, dict))
+
+    return content, model, conv_id, tool_calls
+
+
+def run_delegate(
+    *,
+    prompt: str,
+    cwd: str,
+    model: str | None = None,
+    effort: str | None = None,
+    read_only: bool = True,
+    idle_timeout: float = 0.0,
+) -> dict[str, Any]:
+    """Run a non-interactive delegated task via Antigravity CLI and clean up its temporary conversation."""
+    from xsession.delegate import run_managed_subprocess
+
+    agy_bin = os.environ.get("AGY_BIN") or "agy"
+    cmd = [
+        agy_bin,
+        "-p",
+        "--output-format",
+        "json",
+        "--disable-slash-commands",
+        "--sandbox",
+        "--mode",
+        "plan" if read_only else "accept-edits",
+    ]
+    if model:
+        cmd.extend(["--model", model])
+    if effort:
+        cmd.extend(["--effort", effort])
+
+    conv_id: str | None = None
+    result: dict[str, Any] = {
+        "content": "",
+        "model": model or "",
+        "tool_calls": [],
+        "exit_code": 1,
+        "timed_out": False,
+        "stderr": "",
+        "elapsed_s": 0.0,
+        "ephemeral": False,
+    }
+    try:
+        proc_res = run_managed_subprocess(
+            cmd,
+            cwd=cwd,
+            stdin_text=prompt,
+            idle_timeout=idle_timeout,
+            label=CLI_NAME,
+        )
+        content, actual_model, conv_id, tool_calls = _extract_agy_json(proc_res.get("stdout", ""))
+        result.update(
+            {
+                "content": content,
+                "model": actual_model or (model or ""),
+                "tool_calls": tool_calls,
+                "exit_code": int(proc_res.get("exit_code", 1)),
+                "timed_out": bool(proc_res.get("timed_out", False)),
+                "stderr": str(proc_res.get("stderr", "")),
+                "elapsed_s": proc_res.get("elapsed_s", 0.0),
+            }
+        )
+    finally:
+        if conv_id:
+            try:
+                clean = subprocess.run(
+                    [agy_bin, "conversations", "clean", "--yes", conv_id],
+                    cwd=cwd,
+                    capture_output=True,
+                    text=True,
+                    timeout=15,
+                    check=False,
+                )
+                result["ephemeral"] = clean.returncode == 0
+            except (OSError, subprocess.TimeoutExpired):
+                result["ephemeral"] = False
+
+    return result
+
