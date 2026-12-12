@@ -33,6 +33,15 @@ _TOOL_CALL_TYPES = {
 }
 _TOOL_OUTPUT_TYPES = {"function_call_output", "custom_tool_call_output"}
 
+_EXEC_TOOL_TYPES = {
+    "collab_tool_call",
+    "command_execution",
+    "file_change",
+    "mcp_tool_call",
+    "tool_call",
+    "web_search",
+}
+
 
 class _Rollout(NamedTuple):
     path: Path
@@ -256,3 +265,113 @@ def _parse_rollout(log_path: Path, turn_id_prefix: str) -> Iterator[dict[str, An
             "content": content,
             "meta": meta,
         }
+
+
+def _parse_exec_output(stdout: str) -> tuple[str, str, list[dict[str, Any]], str]:
+    """Extract the reply, model when reported, tool calls, and JSONL error."""
+    content = ""
+    model = ""
+    error = ""
+    tool_calls: list[dict[str, Any]] = []
+    for line in stdout.splitlines():
+        try:
+            event = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(event, dict):
+            continue
+
+        reported_model = event.get("model")
+        if isinstance(reported_model, str) and reported_model:
+            model = reported_model
+
+        event_type = event.get("type")
+        if event_type in ("error", "turn.failed"):
+            details = event if event_type == "error" else event.get("error")
+            if isinstance(details, dict) and isinstance(message := details.get("message"), str):
+                error = message
+
+        item = event.get("item")
+        if event_type != "item.completed" or not isinstance(item, dict):
+            continue
+        item_type = item.get("type")
+        if item_type == "agent_message":
+            text = item.get("text")
+            if item.get("phase") != "commentary" and isinstance(text, str) and text.strip():
+                content = text.strip()
+        elif isinstance(item_type, str) and item_type in _EXEC_TOOL_TYPES:
+            call = {
+                key: item[key]
+                for key in ("id", "type", "server", "command", "arguments", "query", "status", "exit_code")
+                if key in item
+            }
+            call["name"] = item.get("tool") or item_type
+            tool_calls.append(call)
+
+    return content, model, tool_calls, error
+
+
+def run_delegate(
+    *,
+    prompt: str,
+    cwd: str,
+    model: str | None = None,
+    effort: str | None = None,
+    read_only: bool = True,
+    idle_timeout: float = 0.0,
+) -> dict[str, Any]:
+    """Run a delegated task without persisting a native Codex session."""
+    from xsession.delegate import run_managed_subprocess
+
+    cmd = [
+        os.environ.get("CODEX_BIN") or "codex",
+        "exec",
+        "--ephemeral",
+        "--json",
+        "--sandbox",
+        "read-only" if read_only else "workspace-write",
+        "--skip-git-repo-check",
+    ]
+    if model is not None:
+        cmd.extend(["--model", model])
+    if effort is not None:
+        cmd.extend(["--config", f"model_reasoning_effort={json.dumps(effort, ensure_ascii=False)}"])
+    cmd.append("-")
+
+    try:
+        process = run_managed_subprocess(
+            cmd,
+            cwd=cwd,
+            stdin_text=prompt,
+            idle_timeout=idle_timeout,
+            label=CLI_NAME,
+        )
+    except OSError as exc:
+        return {
+            "content": "",
+            "model": "",
+            "tool_calls": [],
+            "exit_code": 1,
+            "timed_out": False,
+            "stderr": str(exc),
+            "elapsed_s": 0.0,
+            "ephemeral": True,
+        }
+
+    content, actual_model, tool_calls, error = _parse_exec_output(process["stdout"])
+    exit_code = process["exit_code"]
+    if not actual_model and exit_code == 0:
+        actual_model = model or ""
+    result = {
+        "content": content,
+        "model": actual_model,
+        "tool_calls": tool_calls,
+        "exit_code": exit_code,
+        "timed_out": process["timed_out"],
+        "stderr": process["stderr"],
+        "elapsed_s": process["elapsed_s"],
+        "ephemeral": True,
+    }
+    if exit_code != 0 and error:
+        result["error"] = error
+    return result
