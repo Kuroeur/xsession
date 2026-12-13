@@ -322,17 +322,25 @@ def delegate_task(
         )
 
     content = str(result.get("content", "") or "").strip()
-    if exit_code != 0 and not content:
-        err_detail = str(result.get("error", "") or result.get("stderr", "")).strip()
-        raise XSessionError(
-            f"Delegated run on '{to_cli}' failed (exit {exit_code}): {err_detail[:400]}",
-            exit_code=exit_code,
-            details={"to_cli": to_cli, "elapsed_s": elapsed_s},
-        )
-
     actual_model = str(result.get("model", "") or "")
     tool_calls = result.get("tool_calls") or []
     ephemeral = bool(result.get("ephemeral", False))
+    err_detail = str(result.get("error", "") or result.get("stderr", "")).strip()
+    is_partial = exit_code != 0 and not content
+
+    if is_partial and not tool_calls:
+        raise XSessionError(
+            f"Delegated run on '{to_cli}' failed (exit {exit_code}): {err_detail[:400]}",
+            exit_code=exit_code,
+            details={"to_cli": to_cli, "elapsed_s": elapsed_s, "partial_saved": False},
+        )
+
+    recorded_content = (
+        f"[partial/interrupted exit={exit_code}] {err_detail[:400]}".strip()
+        if is_partial
+        else content
+    )
+
     now_iso = utc_now_iso()
     ts_ms = time.time_ns() // 1_000_000
     delegate_client = f"{to_cli}:delegate-{ts_ms}"
@@ -350,21 +358,26 @@ def delegate_task(
             "read_only": not write,
         },
     }
+    asst_meta: dict[str, Any] = {
+        "model": actual_model,
+        "tool_calls": tool_calls,
+        "delegated_by": caller_key or "",
+        "ephemeral": ephemeral,
+        "elapsed_s": elapsed_s,
+        "exit_code": exit_code,
+    }
+    if is_partial:
+        asst_meta["partial"] = True
+        asst_meta["error"] = err_detail[:400]
+
     raw_asst_turn = {
         "turn_id": f"{delegate_client}:reply",
         "ts": utc_now_iso(),
         "cli": to_cli,
         "client": delegate_client,
         "role": "assistant",
-        "content": content,
-        "meta": {
-            "model": actual_model,
-            "tool_calls": tool_calls,
-            "delegated_by": caller_key or "",
-            "ephemeral": ephemeral,
-            "elapsed_s": elapsed_s,
-            "exit_code": exit_code,
-        },
+        "content": recorded_content,
+        "meta": asst_meta,
     }
 
     red_user, c1 = _redact_obj(raw_user_turn)
@@ -397,6 +410,19 @@ def delegate_task(
         meta["redaction_count"] = int(meta.get("redaction_count", 0)) + redactions
         atomic_write_json(meta_path, meta)
         store._sync_index_entry(meta)
+
+    if is_partial:
+        raise XSessionError(
+            f"Delegated run on '{to_cli}' failed (exit {exit_code}); partial progress saved to transcript: "
+            f"{err_detail[:400]}",
+            exit_code=exit_code,
+            details={
+                "to_cli": to_cli,
+                "elapsed_s": elapsed_s,
+                "partial_saved": True,
+                "tool_calls": len(tool_calls),
+            },
+        )
 
     return {
         "session_id": sid,

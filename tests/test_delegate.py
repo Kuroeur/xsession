@@ -159,6 +159,48 @@ print(json.dumps({{
         invocations2 = [json.loads(line) for line in self.stub_log.read_text(encoding="utf-8").splitlines()]
         self.assertIn("accept-edits", invocations2[2]["args"])
 
+    def test_delegate_failure_preserves_partial_progress(self) -> None:
+        fail_stub = self.tmp / "fail-agy.py"
+        fail_stub.write_text(
+            """#!/usr/bin/env python3
+import json, sys
+args = sys.argv[1:]
+if args[:2] == ["conversations", "clean"]:
+    sys.exit(0)
+print(json.dumps({
+    "conversation_id": "temp-fail-conv",
+    "model": "gemini-4-neon-medium",
+    "result": "",
+    "tool_calls": [{"name": "read_file"}, {"name": "run_command"}],
+}))
+print("rate limit exceeded", file=sys.stderr)
+sys.exit(1)
+""",
+            encoding="utf-8",
+        )
+        fail_stub.chmod(fail_stub.stat().st_mode | stat.S_IEXEC)
+
+        created = self.store.create_session("partial-delegate", cwd=str(self.cwd), cli="codex")
+        sid = created["id"]
+        with patch.dict(os.environ, {"AGY_BIN": str(fail_stub)}):
+            with self.assertRaises(XSessionError) as ctx:
+                delegate_task(
+                    self.store,
+                    sid,
+                    to_cli="antigravity",
+                    task="Analyze logs",
+                    cwd=str(self.cwd),
+                )
+        self.assertEqual(ctx.exception.exit_code, 1)
+        self.assertTrue(ctx.exception.details.get("partial_saved"))
+        self.assertEqual(ctx.exception.details.get("tool_calls"), 2)
+
+        _, _, turns = self.store.read_turns(sid)
+        self.assertEqual(len(turns), 2)
+        self.assertTrue(turns[1]["meta"].get("partial"))
+        self.assertIn("rate limit exceeded", turns[1]["content"])
+        self.assertEqual(len(turns[1]["meta"].get("tool_calls", [])), 2)
+
 
 if __name__ == "__main__":
     unittest.main()

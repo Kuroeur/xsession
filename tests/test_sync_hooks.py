@@ -314,6 +314,55 @@ class LiveSyncAndHookTests(unittest.TestCase):
         tids = [t.get("turn_id") for t in turns if t.get("role") != "system"]
         self.assertEqual(len(tids), len(set(tids)))
 
+    def test_pull_lazy_peer_sync_catches_aborted_turn_without_stop_push(self) -> None:
+        created = self.store.create_session("lazy-peer", cwd=str(self.cwd), cli="codex")
+        sid = created["id"]
+        bind_client(self.store, sid, "antigravity", self.conv_id)
+        bind_client(self.store, sid, "codex", self.codex_thread)
+
+        # Codex writes a user prompt + tool step (NO final assistant reply, NO Stop push!)
+        self._write_codex_rows(
+            [
+                {
+                    "timestamp": "2026-12-13T07:00:00Z",
+                    "ordinal": 1,
+                    "type": "response_item",
+                    "payload": {
+                        "type": "message",
+                        "role": "user",
+                        "content": [{"type": "input_text", "text": "Run long benchmark"}],
+                    },
+                },
+                {
+                    "timestamp": "2026-12-13T07:00:10Z",
+                    "ordinal": 2,
+                    "type": "response_item",
+                    "payload": {
+                        "type": "function_call_output",
+                        "call_id": "call_b1",
+                        "output": "benchmark step 1 output",
+                    },
+                },
+            ]
+        )
+
+        # Antigravity pulls directly without Codex ever calling push_client
+        pulled = pull_client(self.store, "antigravity", self.conv_id)
+        self.assertIn("Run long benchmark", pulled["text"])
+        self.assertIn("codex recorded 1 tool step(s) without a final reply yet", pulled["text"])
+        # Raw tool output is captured in transcript.jsonl on disk
+        _, _, all_turns = self.store.read_turns(sid)
+        self.assertEqual(len(all_turns), 2)
+        self.assertTrue(any("benchmark step 1 output" in t.get("content", "") for t in all_turns))
+
+        # Codex's own head_line was NOT falsely advanced past future AGY turns
+        self.assertEqual(client_status(self.store, "codex", self.codex_thread)["head_line"], 0)
+
+        # Second pull with unchanged Codex log returns empty (mtime:size skip)
+        pulled2 = pull_client(self.store, "antigravity", self.conv_id)
+        self.assertEqual(pulled2["count"], 0)
+        self.assertEqual(pulled2["text"], "")
+
     def test_pull_max_chars_truncation(self) -> None:
         created = self.store.create_session("cap-session", cwd=str(self.cwd), cli="codex")
         sid = created["id"]

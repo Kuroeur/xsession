@@ -172,6 +172,219 @@ def client_status(
         }
 
 
+def _log_signature(path: Path) -> str:
+    try:
+        st = path.stat()
+        return f"{st.st_mtime:.6f}:{st.st_size}"
+    except OSError:
+        return ""
+
+
+def _push_client_unlocked(
+    store: SessionStore,
+    refs: dict[str, Any],
+    client_key: str,
+    cli: str,
+    native_id: str,
+    *,
+    cwd: str | None = None,
+    log_path: str | None = None,
+    skip_if_unchanged: bool = False,
+    advance_self_head: bool = True,
+) -> dict[str, Any]:
+    """Internal push implementation; caller must hold _store_lock(store)."""
+    entry = refs["clients"].get(client_key)
+    if not isinstance(entry, dict):
+        return {"client": client_key, "mounted": False, "added": 0, "rewound": 0}
+
+    sid = str(entry["session_id"])
+    sdir = store.session_dir(sid)
+    meta_path = sdir / "meta.json"
+    if not meta_path.exists():
+        return {"client": client_key, "mounted": False, "added": 0, "rewound": 0}
+
+    adapters = discover_adapters(store.adapters_dir)
+    adapter = adapters.get(cli)
+    if adapter is None:
+        if skip_if_unchanged:
+            return {"client": client_key, "mounted": True, "session_id": sid, "added": 0, "rewound": 0}
+        raise XSessionError(f"No adapter found for CLI '{cli}'.", exit_code=3)
+
+    if log_path:
+        resolved_log = Path(log_path).expanduser().resolve()
+        if not resolved_log.exists():
+            if skip_if_unchanged:
+                return {"client": client_key, "mounted": True, "session_id": sid, "added": 0, "rewound": 0}
+            raise XSessionError(f"Log path does not exist: {resolved_log}", exit_code=3)
+        resolved_native_id = native_id
+    else:
+        resolved_log, resolved_native_id, err = adapter.detect_log(
+            cwd=cwd or "",
+            native_session_id=native_id,
+        )
+        if err or resolved_log is None:
+            return {
+                "client": client_key,
+                "mounted": True,
+                "session_id": sid,
+                "added": 0,
+                "rewound": 0,
+                "skipped_reason": err or "native log not found",
+            }
+
+    sig = _log_signature(resolved_log)
+    if skip_if_unchanged and sig and entry.get("last_log_sig") == sig:
+        return {
+            "client": client_key,
+            "mounted": True,
+            "session_id": sid,
+            "added": 0,
+            "rewound": 0,
+            "skipped_unchanged": True,
+        }
+
+    raw_turns = adapter.parse_turns(resolved_log, native_id=resolved_native_id)
+    redaction_count = 0
+    new_by_id: dict[str, dict[str, Any]] = {}
+    for turn in raw_turns:
+        tid = str(turn.get("turn_id", ""))
+        if not tid:
+            continue
+        redacted_turn, cnt = _redact_obj(turn)
+        redaction_count += cnt
+        redacted_turn["client"] = client_key
+        # If an adapter emits duplicate turn_ids, keep only the latest occurrence.
+        if tid in new_by_id:
+            del new_by_id[tid]
+        new_by_id[tid] = redacted_turn
+    normalized_turns = list(new_by_id.values())
+
+    tpath = sdir / "transcript.jsonl"
+    existing = _read_transcript_lines(tpath)
+
+    # Detect in-place rewind/truncation for this client's non-rewind turns
+    rewound_count = 0
+    kept_records: list[dict[str, Any]] = []
+    for rec in existing:
+        is_rewind_evt = (rec.get("meta") or {}).get("event") == "rewind"
+        if not is_rewind_evt and _is_same_client(rec, client_key):
+            tid = str(rec.get("turn_id", ""))
+            replacement = new_by_id.get(tid)
+            if replacement is None or replacement.get("content") != rec.get("content"):
+                rewound_count += 1
+                continue
+        kept_records.append(rec)
+
+    existing_ids = {str(r.get("turn_id", "")) for r in kept_records if r.get("turn_id")}
+    to_append = [t for t in normalized_turns if str(t.get("turn_id", "")) not in existing_ids]
+
+    changed = rewound_count > 0 or len(to_append) > 0
+    if rewound_count > 0:
+        rewind_notice = {
+            "turn_id": f"xsession:rewind:{client_key}:{time.time_ns() // 1_000_000}",
+            "ts": utc_now_iso(),
+            "cli": cli,
+            "client": client_key,
+            "role": "system",
+            "content": (
+                f"[xsession] {cli} rewound {rewound_count} turn(s); "
+                f"earlier turns from {client_key} were removed."
+            ),
+            "meta": {"event": "rewind", "rewound_count": rewound_count},
+        }
+        notice_idx = len(kept_records)
+        final_records = kept_records + [rewind_notice] + to_append
+        atomic_write_text(
+            tpath,
+            "\n".join(json.dumps(r, ensure_ascii=False) for r in final_records) + "\n",
+        )
+        # Ensure peer clients see the rewind notice on their next pull
+        for peer_key, peer_entry in refs["clients"].items():
+            if peer_key == client_key or not isinstance(peer_entry, dict):
+                continue
+            if peer_entry.get("session_id") == sid:
+                peer_head = int(peer_entry.get("head_line", 0))
+                if peer_head > notice_idx:
+                    peer_entry["head_line"] = notice_idx
+        total_lines = len(final_records)
+    elif to_append:
+        with tpath.open("a", encoding="utf-8") as fh:
+            fh.write("\n".join(json.dumps(r, ensure_ascii=False) for r in to_append) + "\n")
+        total_lines = len(existing) + len(to_append)
+    else:
+        total_lines = len(existing)
+
+    if advance_self_head:
+        entry["head_line"] = total_lines
+    if sig:
+        entry["last_log_sig"] = sig
+    entry["updated_at"] = utc_now_iso()
+    _save_refs(store, refs)
+
+    if changed:
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        meta["turn_count"] = total_lines
+        meta["last_cli"] = cli
+        meta["updated_at"] = utc_now_iso()
+        meta["redaction_count"] = int(meta.get("redaction_count", 0)) + redaction_count
+        atomic_write_json(meta_path, meta)
+        store._sync_index_entry(meta)
+
+    return {
+        "client": client_key,
+        "mounted": True,
+        "session_id": sid,
+        "added": len(to_append),
+        "rewound": rewound_count,
+        "total_lines": total_lines,
+        "redactions": redaction_count,
+    }
+
+
+def _sync_peers_unlocked(
+    store: SessionStore,
+    refs: dict[str, Any],
+    session_id: str,
+    exclude_client: str | None = None,
+) -> int:
+    """Best-effort lazy push for peer clients whose native logs changed since last push."""
+    total_added = 0
+    for peer_key, peer_entry in list(refs["clients"].items()):
+        if peer_key == exclude_client or not isinstance(peer_entry, dict):
+            continue
+        if peer_entry.get("session_id") != session_id:
+            continue
+        peer_cli = str(peer_entry.get("cli", "") or "")
+        peer_native_id = str(peer_entry.get("native_id", "") or "")
+        if not peer_cli or not peer_native_id:
+            continue
+        try:
+            res = _push_client_unlocked(
+                store,
+                refs,
+                peer_key,
+                peer_cli,
+                peer_native_id,
+                skip_if_unchanged=True,
+                advance_self_head=False,
+            )
+            total_added += int(res.get("added", 0))
+        except Exception:
+            continue
+    return total_added
+
+
+def sync_session_peers(
+    store: SessionStore,
+    session_id: str,
+    exclude_client: str | None = None,
+) -> int:
+    """Catch up any peer clients mounted to session_id whose native logs have unpushed turns."""
+    with _store_lock(store):
+        refs = _load_refs(store)
+        return _sync_peers_unlocked(store, refs, session_id, exclude_client=exclude_client)
+
+
 def push_client(
     store: SessionStore,
     cli: str,
@@ -186,137 +399,17 @@ def push_client(
     client_key = make_client_key(cli, native_id)
     with _store_lock(store):
         refs = _load_refs(store)
-        entry = refs["clients"].get(client_key)
-        if not isinstance(entry, dict):
-            return {"client": client_key, "mounted": False, "added": 0, "rewound": 0}
-
-        sid = str(entry["session_id"])
-        sdir = store.session_dir(sid)
-        meta_path = sdir / "meta.json"
-        if not meta_path.exists():
-            return {"client": client_key, "mounted": False, "added": 0, "rewound": 0}
-
-        adapters = discover_adapters(store.adapters_dir)
-        adapter = adapters.get(cli)
-        if adapter is None:
-            raise XSessionError(f"No adapter found for CLI '{cli}'.", exit_code=3)
-
-        if log_path:
-            resolved_log = Path(log_path).expanduser().resolve()
-            if not resolved_log.exists():
-                raise XSessionError(f"Log path does not exist: {resolved_log}", exit_code=3)
-            resolved_native_id = native_id
-        else:
-            resolved_log, resolved_native_id, err = adapter.detect_log(
-                cwd=cwd or "",
-                native_session_id=native_id,
-            )
-            if err or resolved_log is None:
-                return {
-                    "client": client_key,
-                    "mounted": True,
-                    "session_id": sid,
-                    "added": 0,
-                    "rewound": 0,
-                    "skipped_reason": err or "native log not found",
-                }
-
-        raw_turns = adapter.parse_turns(resolved_log, native_id=resolved_native_id)
-        redaction_count = 0
-        new_by_id: dict[str, dict[str, Any]] = {}
-        for turn in raw_turns:
-            tid = str(turn.get("turn_id", ""))
-            if not tid:
-                continue
-            redacted_turn, cnt = _redact_obj(turn)
-            redaction_count += cnt
-            redacted_turn["client"] = client_key
-            # If an adapter emits duplicate turn_ids, keep only the latest occurrence.
-            if tid in new_by_id:
-                del new_by_id[tid]
-            new_by_id[tid] = redacted_turn
-        normalized_turns = list(new_by_id.values())
-
-        tpath = sdir / "transcript.jsonl"
-        existing = _read_transcript_lines(tpath)
-
-        # Detect in-place rewind/truncation for this client's non-rewind turns
-        rewound_count = 0
-        kept_records: list[dict[str, Any]] = []
-        first_removed_idx: int | None = None
-        for idx, rec in enumerate(existing):
-            is_rewind_evt = (rec.get("meta") or {}).get("event") == "rewind"
-            if not is_rewind_evt and _is_same_client(rec, client_key):
-                tid = str(rec.get("turn_id", ""))
-                replacement = new_by_id.get(tid)
-                if replacement is None or replacement.get("content") != rec.get("content"):
-                    rewound_count += 1
-                    if first_removed_idx is None:
-                        first_removed_idx = idx
-                    continue
-            kept_records.append(rec)
-
-        existing_ids = {str(r.get("turn_id", "")) for r in kept_records if r.get("turn_id")}
-        to_append = [t for t in normalized_turns if str(t.get("turn_id", "")) not in existing_ids]
-
-        changed = rewound_count > 0 or len(to_append) > 0
-        if rewound_count > 0:
-            rewind_notice = {
-                "turn_id": f"xsession:rewind:{client_key}:{time.time_ns() // 1_000_000}",
-                "ts": utc_now_iso(),
-                "cli": cli,
-                "client": client_key,
-                "role": "system",
-                "content": (
-                    f"[xsession] {cli} rewound {rewound_count} turn(s); "
-                    f"earlier turns from {client_key} were removed."
-                ),
-                "meta": {"event": "rewind", "rewound_count": rewound_count},
-            }
-            notice_idx = len(kept_records)
-            final_records = kept_records + [rewind_notice] + to_append
-            atomic_write_text(
-                tpath,
-                "\n".join(json.dumps(r, ensure_ascii=False) for r in final_records) + "\n",
-            )
-            # Ensure peer clients see the rewind notice on their next pull
-            for peer_key, peer_entry in refs["clients"].items():
-                if peer_key == client_key or not isinstance(peer_entry, dict):
-                    continue
-                if peer_entry.get("session_id") == sid:
-                    peer_head = int(peer_entry.get("head_line", 0))
-                    if peer_head > notice_idx:
-                        peer_entry["head_line"] = notice_idx
-            total_lines = len(final_records)
-        elif to_append:
-            with tpath.open("a", encoding="utf-8") as fh:
-                fh.write("\n".join(json.dumps(r, ensure_ascii=False) for r in to_append) + "\n")
-            total_lines = len(existing) + len(to_append)
-        else:
-            total_lines = len(existing)
-
-        entry["head_line"] = total_lines
-        entry["updated_at"] = utc_now_iso()
-        _save_refs(store, refs)
-
-        if changed:
-            meta = json.loads(meta_path.read_text(encoding="utf-8"))
-            meta["turn_count"] = total_lines
-            meta["last_cli"] = cli
-            meta["updated_at"] = utc_now_iso()
-            meta["redaction_count"] = int(meta.get("redaction_count", 0)) + redaction_count
-            atomic_write_json(meta_path, meta)
-            store._sync_index_entry(meta)
-
-        return {
-            "client": client_key,
-            "mounted": True,
-            "session_id": sid,
-            "added": len(to_append),
-            "rewound": rewound_count,
-            "total_lines": total_lines,
-            "redactions": redaction_count,
-        }
+        return _push_client_unlocked(
+            store,
+            refs,
+            client_key,
+            cli,
+            native_id,
+            cwd=cwd,
+            log_path=log_path,
+            skip_if_unchanged=False,
+            advance_self_head=True,
+        )
 
 
 def _format_pull_turn(rec: dict[str, Any]) -> str | None:
@@ -367,6 +460,9 @@ def pull_client(
         if not meta_path.exists():
             return {"client": client_key, "mounted": False, "count": 0, "text": ""}
 
+        # Lazily catch up any peer clients whose native logs updated without a Stop push.
+        _sync_peers_unlocked(store, refs, sid, exclude_client=client_key)
+
         meta = json.loads(meta_path.read_text(encoding="utf-8"))
         tpath = sdir / "transcript.jsonl"
         records = _read_transcript_lines(tpath)
@@ -374,12 +470,27 @@ def pull_client(
         head_line = min(int(entry.get("head_line", 0)), total_lines)
 
         formatted_blocks: list[str] = []
+        peer_tool_counts: dict[str, int] = {}
+        peer_has_reply: set[str] = set()
         for rec in records[head_line:]:
             if _is_same_client(rec, client_key):
                 continue
+            r_cli = str(rec.get("cli", "unknown"))
+            r_role = str(rec.get("role", ""))
+            if r_role == "tool":
+                peer_tool_counts[r_cli] = peer_tool_counts.get(r_cli, 0) + 1
+            elif r_role == "assistant" and str(rec.get("content", "") or "").strip():
+                peer_has_reply.add(r_cli)
             block = _format_pull_turn(rec)
             if block:
                 formatted_blocks.append(block)
+
+        for peer_cli, tool_cnt in peer_tool_counts.items():
+            if peer_cli not in peer_has_reply:
+                formatted_blocks.append(
+                    f"SYSTEM: [xsession] {peer_cli} recorded {tool_cnt} tool step(s) without a final reply yet "
+                    "(in progress or interrupted); run 'xsession tail' to inspect."
+                )
 
         entry["head_line"] = total_lines
         entry["updated_at"] = utc_now_iso()

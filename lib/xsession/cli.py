@@ -19,6 +19,7 @@ from .sync import (
     client_status,
     pull_client,
     push_client,
+    sync_session_peers,
     unmount_client,
 )
 
@@ -249,6 +250,11 @@ def main(argv: list[str] | None = None) -> int:
         if cmd in {"mount", "load"}:
             res = store.mount_session(query=args.target, cwd=args.cwd)
             inferred_id = _infer_native_id(args.cli, args.native_id)
+            exclude_key = f"{args.cli}:{inferred_id}" if (args.cli and args.cli != "unknown" and inferred_id) else None
+            try:
+                sync_session_peers(store, res["id"], exclude_client=exclude_key)
+            except Exception:
+                pass
             if args.cli and args.cli != "unknown" and inferred_id:
                 res["ref"] = bind_client(store, res["id"], args.cli, inferred_id)
             _emit(res, args.json, _fmt_mount)
