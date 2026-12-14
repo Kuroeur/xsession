@@ -355,7 +355,7 @@ def list_models() -> dict[str, Any]:
         clean = _ANSI_RE.sub("", segment).strip()
         if not clean:
             continue
-        match = re.match(r"^([a-zA-Z0-9][a-zA-Z0-9._:-]+)\s{2,}(.+)$", clean)
+        match = re.match(r"^([a-zA-Z0-9][a-zA-Z0-9._:-]+)(?:\t+|\s{2,})(.+)$", clean)
         if not match:
             continue
         mid, mname = match.group(1).strip(), match.group(2).strip()

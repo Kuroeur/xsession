@@ -174,6 +174,7 @@ Return dict fields:
    - **Fallback**: If no native ephemeral flag exists but the CLI provides a non-interactive delete/clean command for a specific session ID, capture the temporary ID from the run output and delete **only that exact ID** in a `finally` block (`"ephemeral": True` if cleanup succeeds).
    - **Last resort**: If neither is available, skip cleanup and return `"ephemeral": False`.
 4. **Testability**: Support an env-var override for the CLI executable (e.g., `CODEX_BIN`, `AGY_BIN`, `CLAUDE_BIN`) and add unit tests verifying flag construction, JSON parsing, and ephemeral cleanup using a stub script in `/tmp`.
+5. **Approval / Sandbox Interop (User-Confirmed Only)**: If this CLI uses an automated approval policy or guardian that blocks non-sandboxed network calls from `~/.xsession/bin/xsession` (for `delegate`, `subagent`, or `models`), document the CLI's native allow-rule mechanism and **ask the user for confirmation** before adding `~/.xsession/bin/xsession` to their local approval rules (never silently weaken security settings).
 
 ### Optional Model Discovery (`list_models`)
 

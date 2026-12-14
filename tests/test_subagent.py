@@ -55,7 +55,7 @@ if args[:2] == ["conversations", "clean"]:
     sys.exit(0)
 
 if args[:1] == ["models"]:
-    sys.stdout.write("\\r⠋ Fetching available models...\\rgemini-4-neon-high             Gemini 4 Neon (High)\\n")
+    sys.stdout.write("\\r⠋ Fetching available models...\\rgemini-4-neon-high\\tGemini 4 Neon (High)\\n")
     sys.stdout.write("gemini-4-carbon-low            Gemini 4 Carbon (Low)\\n")
     sys.exit(0)
 
