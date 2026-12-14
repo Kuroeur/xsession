@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from .adapter_base import discover_adapters
-from .delegate import delegate_task
+from .delegate import delegate_task, run_subagent
 from .export_md import export_turns_to_markdown
 from .store import SessionStore, XSessionError, atomic_write_text
 from .sync import (
@@ -181,6 +181,21 @@ def build_parser() -> argparse.ArgumentParser:
     p_delegate.add_argument("--idle-timeout", type=float, default=0.0, help="Abort after N seconds with no output (0 = disabled).")
     p_delegate.add_argument("--cwd", default=None, help="Working directory for the delegated run.")
 
+    p_subagent = sub.add_parser(
+        "subagent",
+        help="Run an isolated, stateless headless subagent (no session context injected; logged to its own JSONL).",
+    )
+    p_subagent.add_argument("--session", default=None, dest="target_session", help="Optional session ID or name to store the subagent JSONL under.")
+    p_subagent.add_argument("--to", required=True, dest="to_cli", help="Target CLI adapter (e.g. codex, antigravity).")
+    p_subagent.add_argument("--task", required=True, help="Self-contained task instructions for the subagent.")
+    p_subagent.add_argument("--from-cli", default=None, help="Caller CLI name (for log metadata).")
+    p_subagent.add_argument("--from-native-id", default=None, help="Caller native session ID (for log metadata).")
+    p_subagent.add_argument("--model", default=None, help="Optional model override (e.g. a faster/cheaper model).")
+    p_subagent.add_argument("--effort", default=None, help="Optional reasoning effort override.")
+    p_subagent.add_argument("--write", action="store_true", help="Allow subagent to modify workspace files (default: read-only).")
+    p_subagent.add_argument("--idle-timeout", type=float, default=0.0, help="Abort after N seconds with no output (0 = disabled).")
+    p_subagent.add_argument("--cwd", default=None, help="Working directory for the subagent run.")
+
     p_save = sub.add_parser("save", help="Save summary.md and capture incremental native transcript.")
     p_save.add_argument("target", help="Session ID or name.")
     p_save.add_argument("--summary-file", required=True, help="Path to updated summary.md file (or '-' for stdin).")
@@ -340,6 +355,34 @@ def main(argv: list[str] | None = None) -> int:
                     f"Delegated to {d['to_cli']} (model={d['model'] or 'default'}, "
                     f"mode={'read-only' if d['read_only'] else 'write'}, "
                     f"ephemeral={d['ephemeral']}, elapsed={d['elapsed_s']}s)\n\n"
+                    f"{d['content']}"
+                ),
+            )
+            return 0
+
+        if cmd == "subagent":
+            caller_id = _infer_native_id(args.from_cli, args.from_native_id)
+            res = run_subagent(
+                store,
+                to_cli=args.to_cli,
+                task=args.task,
+                target_session=args.target_session,
+                cwd=args.cwd,
+                from_cli=args.from_cli,
+                from_native_id=caller_id,
+                model=args.model,
+                effort=args.effort,
+                write=args.write,
+                idle_timeout=args.idle_timeout,
+            )
+            _emit(
+                res,
+                args.json,
+                lambda d: (
+                    f"Subagent {d['to_cli']} [{d['run_id']}] (model={d['model'] or 'default'}, "
+                    f"mode={'read-only' if d['read_only'] else 'write'}, "
+                    f"ephemeral={d['ephemeral']}, elapsed={d['elapsed_s']}s)\n"
+                    f"Log: {d['log_path']}\n\n"
                     f"{d['content']}"
                 ),
             )

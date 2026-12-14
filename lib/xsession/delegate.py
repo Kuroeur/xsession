@@ -1,15 +1,17 @@
-"""Same-session cross-CLI task delegation (xsession delegate)."""
+"""Same-session cross-CLI task delegation (xsession delegate) and stateless subagents (xsession subagent)."""
 
 from __future__ import annotations
 
 import ctypes
 import json
 import os
+import re
 import select
 import signal
 import subprocess
 import sys
 import time
+import uuid
 from pathlib import Path
 from typing import Any, Callable
 
@@ -434,5 +436,210 @@ def delegate_task(
         "elapsed_s": elapsed_s,
         "exit_code": exit_code,
         "redactions": redactions,
+        "content": red_asst["content"],
+    }
+
+
+def _build_subagent_prompt(task: str, *, read_only: bool) -> str:
+    mode_note = (
+        "Mode: READ-ONLY. Do NOT modify files; inspect, review, or answer the task only."
+        if read_only
+        else "Mode: WORKSPACE-WRITE. You may edit files and run commands as needed to complete the task."
+    )
+    sections = [
+        "You are executing an isolated, stateless headless subagent task.",
+        mode_note,
+        "Do NOT invoke `xsession delegate` or `xsession subagent` recursively.",
+        "If requirements are ambiguous, require out-of-scope edits, or fail verification twice, "
+        "stop and report the exact blocker clearly instead of guessing.",
+        "",
+        "=== Subagent Task ===",
+        task.strip(),
+        "",
+    ]
+    return "\n".join(sections)
+
+
+def run_subagent(
+    store: SessionStore,
+    *,
+    to_cli: str,
+    task: str,
+    target_session: str | None = None,
+    cwd: str | None = None,
+    from_cli: str | None = None,
+    from_native_id: str | None = None,
+    model: str | None = None,
+    effort: str | None = None,
+    write: bool = False,
+    idle_timeout: float = 0.0,
+) -> dict[str, Any]:
+    """Run an isolated, stateless headless subagent without injecting session context or touching transcript.jsonl."""
+    if os.environ.get(DELEGATE_DEPTH_ENV):
+        raise XSessionError(
+            "Nested delegation/subagent execution is forbidden (XSESSION_DELEGATE_DEPTH is already set).",
+            exit_code=4,
+        )
+
+    clean_task = task.strip()
+    if not clean_task:
+        raise XSessionError("Subagent task prompt cannot be empty.")
+
+    sid: str | None = None
+    session_name: str | None = None
+    meta_cwd: str | None = None
+    if target_session:
+        sid = store.resolve_id(target_session)
+        meta = store._read_meta(sid)
+        session_name = meta.get("name")
+        meta_cwd = meta.get("cwd")
+        subagents_dir = store.session_dir(sid) / "subagents"
+    else:
+        subagents_dir = store.root / "subagents"
+
+    resolved_cwd = str(Path(cwd or meta_cwd or os.getcwd()).expanduser().resolve())
+
+    adapters = discover_adapters(store.adapters_dir)
+    adapter = adapters.get(to_cli)
+    if adapter is None:
+        raise XSessionError(
+            f"No adapter found for target CLI '{to_cli}'.",
+            exit_code=3,
+            details={"available_adapters": sorted(adapters.keys())},
+        )
+    if adapter.run_delegate is None:
+        raise XSessionError(
+            f"Adapter '{to_cli}' does not implement run_delegate(). "
+            "Onboard delegation for this CLI via Step 6 of ~/.xsession/BOOTSTRAP.md.",
+            exit_code=3,
+        )
+
+    caller_key = make_client_key(from_cli, from_native_id) if (from_cli and from_native_id) else ""
+    prompt = _build_subagent_prompt(clean_task, read_only=not write)
+    t0 = time.monotonic()
+    result = adapter.run_delegate(
+        prompt=prompt,
+        cwd=resolved_cwd,
+        model=model,
+        effort=effort,
+        read_only=not write,
+        idle_timeout=idle_timeout,
+    )
+    elapsed_s = round(result.get("elapsed_s", time.monotonic() - t0), 2)
+
+    exit_code = int(result.get("exit_code", 1))
+    if result.get("timed_out"):
+        raise XSessionError(
+            f"Subagent run on '{to_cli}' exceeded idle timeout ({idle_timeout}s) and was terminated.",
+            exit_code=124,
+            details={"to_cli": to_cli, "elapsed_s": elapsed_s},
+        )
+
+    content = str(result.get("content", "") or "").strip()
+    actual_model = str(result.get("model", "") or "")
+    tool_calls = result.get("tool_calls") or []
+    ephemeral = bool(result.get("ephemeral", False))
+    err_detail = str(result.get("error", "") or result.get("stderr", "")).strip()
+    is_partial = exit_code != 0 and not content
+
+    if is_partial and not tool_calls:
+        raise XSessionError(
+            f"Subagent run on '{to_cli}' failed (exit {exit_code}): {err_detail[:400]}",
+            exit_code=exit_code,
+            details={"to_cli": to_cli, "elapsed_s": elapsed_s, "partial_saved": False},
+        )
+
+    recorded_content = (
+        f"[partial/interrupted exit={exit_code}] {err_detail[:400]}".strip()
+        if is_partial
+        else content
+    )
+
+    now_iso = utc_now_iso()
+    ts_stamp = time.strftime("%Y%m%d-%H%M%S", time.gmtime())
+    safe_cli = re.sub(r"[^a-zA-Z0-9._-]+", "-", to_cli).strip("-") or "cli"
+    run_id = f"{ts_stamp}-{safe_cli}-{uuid.uuid4().hex[:8]}"
+    subagent_client = f"{to_cli}:subagent-{run_id}"
+
+    raw_user_turn = {
+        "turn_id": f"{subagent_client}:task",
+        "ts": now_iso,
+        "cli": from_cli or "subagent",
+        "client": subagent_client,
+        "role": "user",
+        "content": clean_task,
+        "meta": {
+            "subagent": True,
+            "run_id": run_id,
+            "to_cli": to_cli,
+            "delegated_by": caller_key,
+            "session_id": sid or "",
+            "read_only": not write,
+            "requested_model": model or "",
+            "requested_effort": effort or "",
+        },
+    }
+    asst_meta: dict[str, Any] = {
+        "subagent": True,
+        "run_id": run_id,
+        "model": actual_model,
+        "tool_calls": tool_calls,
+        "delegated_by": caller_key,
+        "session_id": sid or "",
+        "ephemeral": ephemeral,
+        "elapsed_s": elapsed_s,
+        "exit_code": exit_code,
+    }
+    if is_partial:
+        asst_meta["partial"] = True
+        asst_meta["error"] = err_detail[:400]
+
+    raw_asst_turn = {
+        "turn_id": f"{subagent_client}:reply",
+        "ts": utc_now_iso(),
+        "cli": to_cli,
+        "client": subagent_client,
+        "role": "assistant",
+        "content": recorded_content,
+        "meta": asst_meta,
+    }
+
+    red_user, c1 = _redact_obj(raw_user_turn)
+    red_asst, c2 = _redact_obj(raw_asst_turn)
+    redactions = c1 + c2
+
+    subagents_dir.mkdir(parents=True, exist_ok=True)
+    log_path = subagents_dir / f"{run_id}.jsonl"
+    with log_path.open("w", encoding="utf-8") as fh:
+        fh.write(json.dumps(red_user, ensure_ascii=False) + "\n")
+        fh.write(json.dumps(red_asst, ensure_ascii=False) + "\n")
+
+    if is_partial:
+        raise XSessionError(
+            f"Subagent run on '{to_cli}' failed (exit {exit_code}); partial progress saved to {log_path}: "
+            f"{err_detail[:400]}",
+            exit_code=exit_code,
+            details={
+                "run_id": run_id,
+                "to_cli": to_cli,
+                "elapsed_s": elapsed_s,
+                "partial_saved": True,
+                "log_path": str(log_path),
+                "tool_calls": len(tool_calls),
+            },
+        )
+
+    return {
+        "run_id": run_id,
+        "session_id": sid,
+        "name": session_name,
+        "to_cli": to_cli,
+        "model": actual_model,
+        "read_only": not write,
+        "ephemeral": ephemeral,
+        "elapsed_s": elapsed_s,
+        "exit_code": exit_code,
+        "redactions": redactions,
+        "log_path": str(log_path),
         "content": red_asst["content"],
     }

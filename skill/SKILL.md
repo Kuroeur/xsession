@@ -1,10 +1,11 @@
 ---
 name: xsession
 description: >-
-  Manage cross-CLI persistent sessions stored in ~/.xsession/. Use when the user
-  asks to mount/load, create, save, list, rename, archive, reopen, search, tail,
-  or export a cross-CLI session (e.g. "xsession mount <name>", "xsession save",
-  "xsession list").
+  Manage cross-CLI persistent sessions stored in ~/.xsession/, delegate shared-context
+  subtasks across CLIs, or spawn isolated stateless headless subagents (including on
+  faster/cheaper models via "xsession subagent"). Use when the user asks to mount/load,
+  create, save, list, rename, archive, reopen, search, tail, export, delegate, or
+  offload well-scoped subtasks to headless subagents.
 ---
 
 # xsession — Cross-CLI Persistent Session Skill
@@ -114,7 +115,33 @@ When the user asks to delegate a subtask within the mounted session to another C
 ```
 Report back the target CLI's actual `model`, `elapsed_s`, `ephemeral` status, and reply.
 
-### 8. Search, Tail, Export Transcript
+### 8. Stateless Headless Subagents (`xsession subagent`)
+Use `xsession subagent` to offload well-scoped, self-contained subtasks to an isolated headless worker (same CLI on a cheaper/faster model, or another CLI) **without** injecting session history and **without** polluting `transcript.jsonl`. Each run is logged to its own `subagents/<run_id>.jsonl` file (under the mounted session if `--session` is given, or `~/.xsession/subagents/` otherwise).
+
+**`delegate` vs `subagent`**:
+- Use **`delegate`** when the target CLI needs the shared conversation history (`summary.md` + recent turns) and the exchange should sync into the main `transcript.jsonl` for peers.
+- Use **`subagent`** for orchestrator-style fan-out where clean isolation matters: codebase exploration, log/data summarization, boilerplate/unit-test authoring, or targeted edits with clear specs.
+
+**Routing & Task-Brief Rules**:
+- **Good candidates**: multi-file read-only searches/inventories, summarizing long logs, implementing bounded changes with explicit file paths and verification commands.
+- **Keep in the main session**: ambiguous requirements, architectural trade-offs, cross-module tightly coupled refactors, or root-cause debugging of subtle bugs.
+- Because no session context is injected, make `--task` **self-contained**: specify exact target files/scope, key constraints, and the verification command (tests/lint) if `--write` is enabled.
+- Default is **read-only**; pass `--write` only for explicit file edits and avoid overlapping file scopes if running multiple write subagents in parallel.
+- Run:
+```bash
+~/.xsession/bin/xsession --json subagent \
+  [--session "<mounted_id>"] \
+  --to <target_cli> \
+  [--model "<model>"] [--effort "<level>"] \
+  [--write] [--idle-timeout <sec>] \
+  --from-cli <current_cli> \
+  --from-native-id "<current_native_id>" \
+  --cwd "$(pwd)" \
+  --task "<self-contained scope, constraints, and verification>"
+```
+Report the subagent's `model`, `elapsed_s`, `log_path`, and reply. If a subagent reports a blocker or fails verification twice, handle the ambiguity in the main session rather than blindly retrying.
+
+### 9. Search, Tail, Export Transcript
 ```bash
 ~/.xsession/bin/xsession search "<mounted_id>" "<query>" --limit 10
 ~/.xsession/bin/xsession tail "<mounted_id>" -n 10
