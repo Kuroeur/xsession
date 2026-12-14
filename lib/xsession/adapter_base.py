@@ -15,6 +15,7 @@ class AdapterSpec:
     detect_log: Callable[..., tuple[Path | None, str | None, str | None]]
     parse_turns: Callable[..., list[dict[str, Any]]]
     run_delegate: Callable[..., dict[str, Any]] | None = None
+    list_models: Callable[[], dict[str, Any]] | None = None
     description: str = ""
 
 
@@ -38,6 +39,7 @@ def discover_adapters(adapters_dir: Path) -> dict[str, AdapterSpec]:
         detect_log = getattr(module, "detect_log", None)
         parse_turns = getattr(module, "parse_turns", None)
         run_delegate = getattr(module, "run_delegate", None)
+        list_models = getattr(module, "list_models", None)
         if not isinstance(cli_name, str) or not callable(detect_log) or not callable(parse_turns):
             continue
 
@@ -47,6 +49,7 @@ def discover_adapters(adapters_dir: Path) -> dict[str, AdapterSpec]:
             detect_log=detect_log,
             parse_turns=parse_turns,
             run_delegate=run_delegate if callable(run_delegate) else None,
+            list_models=list_models if callable(list_models) else None,
             description=str(getattr(module, "DESCRIPTION", "")),
         )
     return adapters

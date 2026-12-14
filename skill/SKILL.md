@@ -115,12 +115,20 @@ When the user asks to delegate a subtask within the mounted session to another C
 ```
 Report back the target CLI's actual `model`, `elapsed_s`, `ephemeral` status, and reply.
 
-### 8. Stateless Headless Subagents (`xsession subagent`)
+### 8. Stateless Headless Subagents (`xsession subagent`) & Dynamic Models (`xsession models`)
 Use `xsession subagent` to offload well-scoped, self-contained subtasks to an isolated headless worker (same CLI on a cheaper/faster model, or another CLI) **without** injecting session history and **without** polluting `transcript.jsonl`. Each run is logged to its own `subagents/<run_id>.jsonl` file (under the mounted session if `--session` is given, or `~/.xsession/subagents/` otherwise).
 
-**`delegate` vs `subagent`**:
-- Use **`delegate`** when the target CLI needs the shared conversation history (`summary.md` + recent turns) and the exchange should sync into the main `transcript.jsonl` for peers.
-- Use **`subagent`** for orchestrator-style fan-out where clean isolation matters: codebase exploration, log/data summarization, boilerplate/unit-test authoring, or targeted edits with clear specs.
+**Boundary: Native Subagent vs `xsession subagent` vs `xsession delegate`**:
+- **CLI native subagent**: Best for same-CLI, same-default-model parallel exploration or multi-turn follow-ups that do not need cross-CLI reach or xsession-level logging.
+- **`xsession subagent`**: Best for **cross-CLI** fan-out, **ad-hoc lower-cost / specific model overrides**, **zero ghost sessions**, or keeping isolated subagent logs inside `xsession` (`subagents/<run_id>.jsonl`).
+- **`xsession delegate`**: Best when the target CLI needs the **shared conversation history** (`summary.md` + recent turns) and the exchange must sync into the main `transcript.jsonl` for peers.
+
+**Model Discovery (Never Guess `--model`)**:
+- Omit `--model` to inherit the target CLI's configured default model.
+- Whenever you need a specific or lower-cost model, **first run** `xsession models` to discover exact valid model IDs dynamically (never invent or guess model slugs):
+```bash
+~/.xsession/bin/xsession models --cli <target_cli>
+```
 
 **Routing & Task-Brief Rules**:
 - **Good candidates**: multi-file read-only searches/inventories, summarizing long logs, implementing bounded changes with explicit file paths and verification commands.

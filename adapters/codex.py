@@ -375,3 +375,69 @@ def run_delegate(
     if exit_code != 0 and error:
         result["error"] = error
     return result
+
+
+def _read_default_model(codex_home: Path) -> str:
+    config_path = codex_home / "config.toml"
+    if not config_path.exists():
+        return ""
+    try:
+        import tomllib
+
+        data = tomllib.loads(config_path.read_text(encoding="utf-8"))
+        val = data.get("model")
+        return val.strip() if isinstance(val, str) else ""
+    except Exception:
+        try:
+            text = config_path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            return ""
+        match = re.search(r'^\s*model\s*=\s*"([^"]+)"', text, re.MULTILINE)
+        return match.group(1).strip() if match else ""
+
+
+def list_models() -> dict[str, Any]:
+    """Dynamically discover available Codex model IDs from local models_cache.json."""
+    codex_home = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex").expanduser()
+    default_model = _read_default_model(codex_home)
+    cache_path = codex_home / "models_cache.json"
+    if not cache_path.exists():
+        return {
+            "models": [],
+            "default": default_model,
+            "source": str(cache_path),
+            "error": f"Codex models cache not found: {cache_path}",
+        }
+
+    try:
+        data = json.loads(cache_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        return {
+            "models": [],
+            "default": default_model,
+            "source": str(cache_path),
+            "error": str(exc),
+        }
+
+    models: list[dict[str, str]] = []
+    seen: set[str] = set()
+    for item in data.get("models", []):
+        if not isinstance(item, dict) or item.get("visibility") == "hide":
+            continue
+        slug = item.get("slug")
+        if not isinstance(slug, str) or not slug.strip() or slug in seen:
+            continue
+        seen.add(slug)
+        display_name = item.get("display_name")
+        models.append(
+            {
+                "id": slug.strip(),
+                "name": display_name.strip() if isinstance(display_name, str) else slug.strip(),
+            }
+        )
+
+    return {
+        "models": models,
+        "default": default_model,
+        "source": str(cache_path),
+    }

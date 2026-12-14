@@ -175,6 +175,22 @@ Return dict fields:
    - **Last resort**: If neither is available, skip cleanup and return `"ephemeral": False`.
 4. **Testability**: Support an env-var override for the CLI executable (e.g., `CODEX_BIN`, `AGY_BIN`, `CLAUDE_BIN`) and add unit tests verifying flag construction, JSON parsing, and ephemeral cleanup using a stub script in `/tmp`.
 
+### Optional Model Discovery (`list_models`)
+
+To let `xsession models [--cli <cli>]` dynamically discover valid `--model` IDs for `delegate` and `subagent` without hardcoding model names, optionally implement:
+
+```python
+def list_models() -> dict[str, Any]: ...
+```
+
+Return a dict with:
+- `models` (`list[dict[str, str]]`): available entries `{"id": "<exact_model_id>", "name": "<display_name>"}`
+- `default` (`str`): current configured default model ID (or `""` if unknown)
+- `source` (`str`): cache file path or CLI command used to discover the list
+- `error` (`str`, optional): diagnostic message if discovery failed
+
+Prefer fast local cache files when the CLI maintains one; otherwise invoke the CLI's native model-listing subcommand. Never hardcode a static list of model names.
+
 ---
 
 ## Step 7: Report Summary

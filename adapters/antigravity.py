@@ -308,3 +308,69 @@ def run_delegate(
 
     return result
 
+
+_ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+
+
+def _read_default_model() -> str:
+    cfg_dir = Path(os.environ.get("AGY_CONFIG_DIR") or Path.home() / ".gemini" / "config").expanduser()
+    settings_path = cfg_dir / "settings.json"
+    if not settings_path.exists():
+        return ""
+    try:
+        data = json.loads(settings_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return ""
+    if not isinstance(data, dict):
+        return ""
+    val = data.get("model") or data.get("defaultModel")
+    return val.strip() if isinstance(val, str) else ""
+
+
+def list_models() -> dict[str, Any]:
+    """Dynamically discover available Antigravity model IDs via `agy models`."""
+    agy_bin = os.environ.get("AGY_BIN") or "agy"
+    default_model = _read_default_model()
+    try:
+        proc = subprocess.run(
+            [agy_bin, "models"],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return {
+            "models": [],
+            "default": default_model,
+            "source": f"{agy_bin} models",
+            "error": str(exc),
+        }
+
+    models: list[dict[str, str]] = []
+    seen: set[str] = set()
+    for raw_line in proc.stdout.splitlines():
+        # Strip carriage-return spinner updates (keep text after the last '\r') and ANSI escapes
+        segment = raw_line.split("\r")[-1]
+        clean = _ANSI_RE.sub("", segment).strip()
+        if not clean:
+            continue
+        match = re.match(r"^([a-zA-Z0-9][a-zA-Z0-9._:-]+)\s{2,}(.+)$", clean)
+        if not match:
+            continue
+        mid, mname = match.group(1).strip(), match.group(2).strip()
+        if mid in seen:
+            continue
+        seen.add(mid)
+        models.append({"id": mid, "name": mname})
+
+    res: dict[str, Any] = {
+        "models": models,
+        "default": default_model,
+        "source": f"{agy_bin} models",
+    }
+    if proc.returncode != 0 and not models:
+        err = (proc.stderr or proc.stdout).strip()
+        res["error"] = err[:400] if err else f"exit code {proc.returncode}"
+    return res
+

@@ -240,6 +240,9 @@ def build_parser() -> argparse.ArgumentParser:
 
     sub.add_parser("adapters", help="List installed CLI log adapters.")
 
+    p_models = sub.add_parser("models", help="Dynamically discover available model IDs from installed CLI adapters.")
+    p_models.add_argument("--cli", default=None, help="Filter to a specific CLI adapter (e.g. codex, antigravity).")
+
     return parser
 
 
@@ -474,6 +477,7 @@ def main(argv: list[str] | None = None) -> int:
                     "path": str(a.path),
                     "description": a.description,
                     "delegate": a.run_delegate is not None,
+                    "models": a.list_models is not None,
                 }
                 for a in adapters.values()
             ]
@@ -488,6 +492,65 @@ def main(argv: list[str] | None = None) -> int:
                 )
                 or "(no adapters installed)",
             )
+            return 0
+
+        if cmd == "models":
+            adapters = discover_adapters(store.adapters_dir)
+            if args.cli:
+                target_adapter = adapters.get(args.cli)
+                if target_adapter is None:
+                    raise XSessionError(
+                        f"No adapter found for CLI '{args.cli}'.",
+                        exit_code=3,
+                        details={"available_adapters": sorted(adapters.keys())},
+                    )
+                selected = [target_adapter]
+            else:
+                selected = list(adapters.values())
+
+            results: dict[str, Any] = {}
+            for adapter in selected:
+                if adapter.list_models is None:
+                    results[adapter.cli_name] = {
+                        "models": [],
+                        "default": "",
+                        "source": "",
+                        "error": f"Adapter '{adapter.cli_name}' does not implement list_models().",
+                    }
+                    continue
+                try:
+                    info = adapter.list_models()
+                except Exception as exc:
+                    info = {"models": [], "default": "", "source": "", "error": str(exc)}
+                results[adapter.cli_name] = {
+                    "models": list(info.get("models") or []),
+                    "default": str(info.get("default") or ""),
+                    "source": str(info.get("source") or ""),
+                    **({"error": str(info["error"])} if info.get("error") else {}),
+                }
+
+            def _fmt_models(data: dict[str, Any]) -> str:
+                if not data:
+                    return "(no adapters installed)"
+                blocks: list[str] = []
+                for cli_name, info in data.items():
+                    header = f"[{cli_name}]"
+                    if info.get("default"):
+                        header += f" (default: {info['default']})"
+                    lines = [header]
+                    if info.get("error"):
+                        lines.append(f"  error: {info['error']}")
+                    for m in info.get("models", []):
+                        mid = m.get("id", "")
+                        mname = m.get("name", "")
+                        suffix = f"  ({mname})" if mname and mname != mid else ""
+                        lines.append(f"  - {mid}{suffix}")
+                    if not info.get("models") and not info.get("error"):
+                        lines.append("  (no models reported)")
+                    blocks.append("\n".join(lines))
+                return "\n\n".join(blocks)
+
+            _emit(results, args.json, _fmt_models)
             return 0
 
     except XSessionError as exc:

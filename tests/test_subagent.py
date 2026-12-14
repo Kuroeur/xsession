@@ -54,6 +54,11 @@ with open(log_file, "a", encoding="utf-8") as fh:
 if args[:2] == ["conversations", "clean"]:
     sys.exit(0)
 
+if args[:1] == ["models"]:
+    sys.stdout.write("\\r⠋ Fetching available models...\\rgemini-4-neon-high             Gemini 4 Neon (High)\\n")
+    sys.stdout.write("gemini-4-carbon-low            Gemini 4 Carbon (Low)\\n")
+    sys.exit(0)
+
 if os.environ.get("FAKE_AGY_FAIL_PARTIAL") == "1":
     print(json.dumps({{
         "conversation_id": "temp-agy-partial-1",
@@ -212,6 +217,59 @@ print(json.dumps({{
         self.assertEqual(payload["to_cli"], "antigravity")
         self.assertEqual(payload["model"], "gemini-4-flash")
         self.assertTrue(Path(payload["log_path"]).exists())
+
+    def test_cli_models_discovers_antigravity_and_codex_dynamically(self) -> None:
+        shutil.copy2(
+            XSESSION_ROOT / "adapters" / "codex.py",
+            self.store_root / "adapters" / "codex.py",
+        )
+        codex_home = self.tmp / "codex-home"
+        codex_home.mkdir()
+        (codex_home / "config.toml").write_text('model = "gpt-6.3-astra"\n', encoding="utf-8")
+        (codex_home / "models_cache.json").write_text(
+            json.dumps({
+                "models": [
+                    {"slug": "gpt-6.3-astra", "display_name": "GPT-6.3-Astra", "visibility": "list"},
+                    {"slug": "gpt-6.1-terra", "display_name": "GPT-6.1 Terra", "visibility": "list"},
+                    {"slug": "internal-hidden", "display_name": "Hidden", "visibility": "hide"},
+                ]
+            }),
+            encoding="utf-8",
+        )
+        agy_cfg = self.tmp / "agy-cfg"
+        agy_cfg.mkdir()
+        (agy_cfg / "settings.json").write_text(
+            json.dumps({"model": "gemini-4-neon-high"}),
+            encoding="utf-8",
+        )
+
+        with patch.dict(os.environ, {"CODEX_HOME": str(codex_home), "AGY_CONFIG_DIR": str(agy_cfg)}):
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = cli.main(["--root", str(self.store_root), "--json", "models"])
+            self.assertEqual(rc, 0)
+            data = json.loads(buf.getvalue())
+
+            self.assertEqual(data["codex"]["default"], "gpt-6.3-astra")
+            self.assertEqual([m["id"] for m in data["codex"]["models"]], ["gpt-6.3-astra", "gpt-6.1-terra"])
+            self.assertEqual(data["antigravity"]["default"], "gemini-4-neon-high")
+            self.assertEqual(
+                [m["id"] for m in data["antigravity"]["models"]],
+                ["gemini-4-neon-high", "gemini-4-carbon-low"],
+            )
+
+            # Single-CLI filter and missing adapter error
+            buf2 = io.StringIO()
+            with redirect_stdout(buf2):
+                rc2 = cli.main(["--root", str(self.store_root), "models", "--cli", "codex"])
+            self.assertEqual(rc2, 0)
+            self.assertIn("gpt-6.1-terra", buf2.getvalue())
+            self.assertNotIn("gemini-4-neon-high", buf2.getvalue())
+
+            buf3 = io.StringIO()
+            with patch("sys.stderr", buf3):
+                rc3 = cli.main(["--root", str(self.store_root), "models", "--cli", "nonexistent"])
+            self.assertEqual(rc3, 3)
 
 
 if __name__ == "__main__":
