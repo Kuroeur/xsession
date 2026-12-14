@@ -41,10 +41,15 @@ class DelegateTests(unittest.TestCase):
 import json, os, sys
 log_file = {str(self.stub_log)!r}
 args = sys.argv[1:]
+prompt_arg = ""
+for a in args:
+    if a.startswith("-p="):
+        prompt_arg = a[3:]
 stdin_data = "" if sys.stdin.isatty() else sys.stdin.read()
 with open(log_file, "a", encoding="utf-8") as fh:
     fh.write(json.dumps({{
         "args": args,
+        "prompt": prompt_arg,
         "stdin": stdin_data,
         "depth": os.environ.get("XSESSION_DELEGATE_DEPTH"),
     }}) + "\\n")
@@ -134,7 +139,9 @@ print(json.dumps({{
         self.assertIn("--sandbox", run_inv["args"])
         self.assertIn("--model", run_inv["args"])
         self.assertIn("--effort", run_inv["args"])
-        self.assertIn("Review sync.py for edge cases", run_inv["stdin"])
+        self.assertNotIn("-p", run_inv["args"])
+        self.assertTrue(run_inv["args"][-1].startswith("-p="))
+        self.assertIn("Review sync.py for edge cases", run_inv["prompt"])
         self.assertEqual(clean_inv["args"], ["conversations", "clean", "--yes", "temp-agy-conv-999"])
 
         # Caller's head_line was advanced -> caller pull sees 0

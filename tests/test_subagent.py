@@ -43,10 +43,15 @@ class SubagentTests(unittest.TestCase):
 import json, os, sys
 log_file = {str(self.stub_log)!r}
 args = sys.argv[1:]
+prompt_arg = ""
+for a in args:
+    if a.startswith("-p="):
+        prompt_arg = a[3:]
 stdin_data = "" if sys.stdin.isatty() else sys.stdin.read()
 with open(log_file, "a", encoding="utf-8") as fh:
     fh.write(json.dumps({{
         "args": args,
+        "prompt": prompt_arg,
         "stdin": stdin_data,
         "depth": os.environ.get("XSESSION_DELEGATE_DEPTH"),
     }}) + "\\n")
@@ -125,9 +130,11 @@ print(json.dumps({{
         invocations = [json.loads(line) for line in self.stub_log.read_text(encoding="utf-8").splitlines()]
         run_inv = invocations[0]
         self.assertEqual(run_inv["depth"], "1")
-        self.assertNotIn("UNIQUE_SUMMARY_MARKER_XYZ", run_inv["stdin"])
-        self.assertNotIn("UNIQUE_HISTORY_MARKER_ABC", run_inv["stdin"])
-        self.assertIn("Inspect utils.py and list public functions", run_inv["stdin"])
+        self.assertNotIn("-p", run_inv["args"])
+        self.assertTrue(run_inv["args"][-1].startswith("-p="))
+        self.assertNotIn("UNIQUE_SUMMARY_MARKER_XYZ", run_inv["prompt"])
+        self.assertNotIn("UNIQUE_HISTORY_MARKER_ABC", run_inv["prompt"])
+        self.assertIn("Inspect utils.py and list public functions", run_inv["prompt"])
         self.assertIn("--model", run_inv["args"])
         self.assertIn("gemini-4-flash", run_inv["args"])
         # Cleanup invocation ran for temporary AGY conversation

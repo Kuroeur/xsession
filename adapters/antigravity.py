@@ -247,7 +247,6 @@ def run_delegate(
     agy_bin = os.environ.get("AGY_BIN") or "agy"
     cmd = [
         agy_bin,
-        "-p",
         "--output-format",
         "json",
         "--disable-slash-commands",
@@ -259,6 +258,7 @@ def run_delegate(
         cmd.extend(["--model", model])
     if effort:
         cmd.extend(["--effort", effort])
+    cmd.append(f"-p={prompt}")
 
     conv_id: str | None = None
     result: dict[str, Any] = {
@@ -275,7 +275,7 @@ def run_delegate(
         proc_res = run_managed_subprocess(
             cmd,
             cwd=cwd,
-            stdin_text=prompt,
+            stdin_text=None,
             idle_timeout=idle_timeout,
             label=CLI_NAME,
         )
