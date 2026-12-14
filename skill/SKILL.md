@@ -116,7 +116,7 @@ When the user asks to delegate a subtask within the mounted session to another C
 Report back the target CLI's actual `model`, `elapsed_s`, `ephemeral` status, and reply.
 
 ### 8. Stateless Headless Subagents (`xsession subagent`) & Dynamic Models (`xsession models`)
-Use `xsession subagent` to offload well-scoped, self-contained subtasks to an isolated headless worker (same CLI on a cheaper/faster model, or another CLI) **without** injecting session history and **without** polluting `transcript.jsonl`. Each run is logged to its own `subagents/<run_id>.jsonl` file (under the mounted session if `--session` is given, or `~/.xsession/subagents/` otherwise).
+Use `xsession subagent` to offload well-scoped, self-contained subtasks to an isolated headless worker (same CLI on a cheaper/faster model, or another CLI) **without** injecting session history and **without** polluting `transcript.jsonl`. Each run is automatically logged to its own `subagents/<run_id>.jsonl` file inside the currently mounted session (`sessions/<sid>/subagents/`, auto-detected from your native session environment + `refs.json`, falling back to `~/.xsession/subagents/` if unmounted).
 
 **Boundary: Native Subagent vs `xsession subagent` vs `xsession delegate`**:
 - **CLI native subagent**: Best for same-CLI, same-default-model parallel exploration or multi-turn follow-ups that do not need cross-CLI reach or xsession-level logging.
@@ -135,15 +135,12 @@ Use `xsession subagent` to offload well-scoped, self-contained subtasks to an is
 - **Keep in the main session**: ambiguous requirements, architectural trade-offs, cross-module tightly coupled refactors, or root-cause debugging of subtle bugs.
 - Because no session context is injected, make `--task` **self-contained**: specify exact target files/scope, key constraints, and the verification command (tests/lint) if `--write` is enabled.
 - Default is **read-only**; pass `--write` only for explicit file edits and avoid overlapping file scopes if running multiple write subagents in parallel.
-- Run:
+- Run (no need to pass `--session` or `--from-native-id`; `xsession` resolves your mounted session automatically):
 ```bash
 ~/.xsession/bin/xsession --json subagent \
-  [--session "<mounted_id>"] \
   --to <target_cli> \
   [--model "<model>"] [--effort "<level>"] \
   [--write] [--idle-timeout <sec>] \
-  --from-cli <current_cli> \
-  --from-native-id "<current_native_id>" \
   --cwd "$(pwd)" \
   --task "<self-contained scope, constraints, and verification>"
 ```

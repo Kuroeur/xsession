@@ -460,6 +460,38 @@ def _build_subagent_prompt(task: str, *, read_only: bool) -> str:
     return "\n".join(sections)
 
 
+def _infer_caller_client(
+    from_cli: str | None,
+    from_native_id: str | None,
+) -> tuple[str | None, str | None]:
+    """Infer caller (cli, native_id) from explicit args or native CLI environment variables."""
+    env_specs = (
+        ("antigravity", ("ANTIGRAVITY_CONVERSATION_ID",)),
+        ("codex", ("CODEX_THREAD_ID", "CODEX_SESSION_ID")),
+        ("claude-code", ("CLAUDE_CODE_SESSION_ID",)),
+    )
+    cli = from_cli if (from_cli and from_cli != "unknown") else None
+    native_id = from_native_id or None
+
+    if cli and not native_id:
+        for spec_cli, env_vars in env_specs:
+            if spec_cli == cli:
+                for var in env_vars:
+                    val = os.environ.get(var)
+                    if val:
+                        native_id = val
+                        break
+                break
+    elif not cli:
+        for spec_cli, env_vars in env_specs:
+            for var in env_vars:
+                val = os.environ.get(var)
+                if val:
+                    return spec_cli, native_id or val
+
+    return cli, native_id
+
+
 def run_subagent(
     store: SessionStore,
     *,
@@ -485,11 +517,27 @@ def run_subagent(
     if not clean_task:
         raise XSessionError("Subagent task prompt cannot be empty.")
 
+    resolved_from_cli, resolved_from_native_id = _infer_caller_client(from_cli, from_native_id)
+    caller_key = (
+        make_client_key(resolved_from_cli, resolved_from_native_id)
+        if (resolved_from_cli and resolved_from_native_id)
+        else ""
+    )
+
     sid: str | None = None
     session_name: str | None = None
     meta_cwd: str | None = None
     if target_session:
         sid = store.resolve_id(target_session)
+    elif caller_key:
+        refs = _load_refs(store)
+        entry = refs.get("clients", {}).get(caller_key)
+        if isinstance(entry, dict):
+            bound_sid = entry.get("session_id")
+            if isinstance(bound_sid, str) and bound_sid and (store.session_dir(bound_sid) / "meta.json").exists():
+                sid = bound_sid
+
+    if sid:
         meta = store._read_meta(sid)
         session_name = meta.get("name")
         meta_cwd = meta.get("cwd")
@@ -514,7 +562,6 @@ def run_subagent(
             exit_code=3,
         )
 
-    caller_key = make_client_key(from_cli, from_native_id) if (from_cli and from_native_id) else ""
     prompt = _build_subagent_prompt(clean_task, read_only=not write)
     t0 = time.monotonic()
     result = adapter.run_delegate(
@@ -564,7 +611,7 @@ def run_subagent(
     raw_user_turn = {
         "turn_id": f"{subagent_client}:task",
         "ts": now_iso,
-        "cli": from_cli or "subagent",
+        "cli": resolved_from_cli or "subagent",
         "client": subagent_client,
         "role": "user",
         "content": clean_task,

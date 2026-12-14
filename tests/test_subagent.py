@@ -85,7 +85,16 @@ print(json.dumps({{
         )
         self.agy_stub.chmod(self.agy_stub.stat().st_mode | stat.S_IEXEC)
 
-        self.env_patch = patch.dict(os.environ, {"AGY_BIN": str(self.agy_stub)})
+        self.env_patch = patch.dict(
+            os.environ,
+            {
+                "AGY_BIN": str(self.agy_stub),
+                "CODEX_THREAD_ID": "",
+                "CODEX_SESSION_ID": "",
+                "ANTIGRAVITY_CONVERSATION_ID": "",
+                "CLAUDE_CODE_SESSION_ID": "",
+            },
+        )
         self.env_patch.start()
         os.environ.pop(DELEGATE_DEPTH_ENV, None)
 
@@ -171,6 +180,33 @@ print(json.dumps({{
         log_path = Path(res["log_path"])
         self.assertEqual(log_path.parent, self.store_root / "subagents")
         self.assertTrue(log_path.exists())
+
+    def test_subagent_auto_resolves_session_from_env_and_refs(self) -> None:
+        created = self.store.create_session("auto-bind-demo", cwd=str(self.cwd), cli="codex")
+        sid = created["id"]
+        bind_client(self.store, sid, "codex", "codex-env-thread-42")
+
+        with patch.dict(os.environ, {"CODEX_THREAD_ID": "codex-env-thread-42"}):
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = cli.main([
+                    "--root", str(self.store_root),
+                    "--json",
+                    "subagent",
+                    "--to", "antigravity",
+                    "--cwd", str(self.cwd),
+                    "--task", "Check auto session binding",
+                ])
+        self.assertEqual(rc, 0)
+        payload = json.loads(buf.getvalue())
+        self.assertEqual(payload["session_id"], sid)
+        self.assertEqual(payload["name"], "auto-bind-demo")
+        log_path = Path(payload["log_path"])
+        self.assertEqual(log_path.parent, self.store.session_dir(sid) / "subagents")
+        self.assertTrue(log_path.exists())
+        sub_lines = [json.loads(line) for line in log_path.read_text(encoding="utf-8").splitlines()]
+        self.assertEqual(sub_lines[0]["cli"], "codex")
+        self.assertEqual(sub_lines[0]["meta"]["delegated_by"], "codex:codex-env-thread-42")
 
     def test_subagent_multiple_runs_produce_distinct_jsonl_files(self) -> None:
         r1 = run_subagent(self.store, to_cli="antigravity", task="Task 1", cwd=str(self.cwd))
