@@ -130,6 +130,10 @@ Use `xsession subagent` to offload well-scoped, self-contained subtasks to an is
 ~/.xsession/bin/xsession models --cli <target_cli>
 ```
 
+**Waiting & Polling Discipline (Applies to Both `delegate` and `subagent`)**:
+- Headless runs typically take **tens of seconds to several minutes**. Prefer blocking synchronously until the command finishes (give your shell/exec tool a multi-minute wait budget instead of yielding after milliseconds).
+- If you run a delegated/subagent command asynchronously so you can continue independent main-thread work, **never** poll in sub-second or few-second loops (every wakeup replays the entire main context and burns quota). Finish your other work first or wait in **30–60+ second** intervals before checking status.
+
 **Routing & Task-Brief Rules**:
 - **Good candidates**: multi-file read-only searches/inventories, summarizing long logs, implementing bounded changes with explicit file paths and verification commands.
 - **Keep in the main session**: ambiguous requirements, architectural trade-offs, cross-module tightly coupled refactors, or root-cause debugging of subtle bugs.
