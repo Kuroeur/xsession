@@ -130,9 +130,10 @@ Use `xsession subagent` to offload well-scoped, self-contained subtasks to an is
 ~/.xsession/bin/xsession models --cli <target_cli>
 ```
 
-**Waiting & Polling Discipline (Applies to Both `delegate` and `subagent`)**:
-- Headless runs typically take **tens of seconds to several minutes**. Prefer blocking synchronously until the command finishes (give your shell/exec tool a multi-minute wait budget instead of yielding after milliseconds).
-- If you run a delegated/subagent command asynchronously so you can continue independent main-thread work, **never** poll in sub-second or few-second loops (every wakeup replays the entire main context and burns quota). Finish your other work first or wait in **30–60+ second** intervals before checking status.
+**Waiting & Zero-Polling Discipline (Applies to `xsession delegate` and `xsession subagent`)**:
+- **Single run**: Headless runs typically take **tens of seconds to several minutes**. Block synchronously until the command exits with a generous timeout (e.g., 5–10 minutes); the tool returns immediately as soon as the process finishes.
+- **Parallel subagents**: Launch them in **one** shell command (`cmd1 > out1 & cmd2 > out2 & wait`) so the OS kernel waits for all of them to finish in a single blocking call with zero polling wakeups.
+- **Main-thread async work**: Only background a run (or a grouped `& ... wait` command) if you have independent main-thread work to do right now. If your host CLI notifies you automatically when background commands finish, rely on that notification; otherwise, finish your main-thread work first and do **one** long-timeout blocking wait to collect the result—**never** run polling loops (not even every few seconds or every minute), because every wakeup replays the entire main context and burns quota.
 
 **Routing & Task-Brief Rules**:
 - **Good candidates**: multi-file read-only searches/inventories, summarizing long logs, implementing bounded changes with explicit file paths and verification commands.
