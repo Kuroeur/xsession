@@ -168,7 +168,7 @@ Return dict fields:
 ### Mandatory Delegation Rules
 
 1. **Reuse `run_managed_subprocess`**: Import `run_managed_subprocess` from `xsession.delegate` so every delegated CLI automatically gets process-group cleanup, Linux `PR_SET_PDEATHSIG` orphan protection, 15s progress heartbeats, `XSESSION_DELEGATE_DEPTH=1` recursion guard, and optional `idle_timeout`.
-2. **Respect `read_only`**: Map `read_only=True` to your CLI's read-only/plan sandbox mode, and `read_only=False` to workspace-write mode. Do not hardcode model/effort when `None` (inherit the CLI's own global defaults).
+2. **Respect `read_only` & Surface Headless Permission Denials**: Map `read_only=True` to your CLI's read-only/plan sandbox mode, and `read_only=False` to a **sandboxed, non-interactive workspace-write mode** that also permits running local verification commands (tests/linters) without interactive permission prompts. If the CLI auto-denies a tool permission in headless mode and produces an empty reply (even with exit code `0`), return a non-zero `exit_code` and a clear `error` message instead of silently returning empty success. Do not hardcode model/effort when `None` (inherit the CLI's own global defaults).
 3. **3-Tier Ephemeral Execution (avoid history clutter)**:
    - **Preferred**: Enable the CLI's native ephemeral / no-persistence flag (e.g., `--ephemeral`, `--no-session-persistence`) so no temporary session is written to disk (`"ephemeral": True`).
    - **Fallback**: If no native ephemeral flag exists but the CLI provides a non-interactive delete/clean command for a specific session ID, capture the temporary ID from the run output and delete **only that exact ID** in a `finally` block (`"ephemeral": True` if cleanup succeeds).

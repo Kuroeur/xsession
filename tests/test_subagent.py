@@ -314,6 +314,78 @@ print(json.dumps({{
                 rc3 = cli.main(["--root", str(self.store_root), "models", "--cli", "nonexistent"])
             self.assertEqual(rc3, 3)
 
+    def test_antigravity_write_uses_sandbox_and_skip_permissions(self) -> None:
+        args_file = self.tmp / "agy_write_args.json"
+        stub = self.tmp / "fake_agy_write.py"
+        stub.write_text(
+            f"""#!/usr/bin/env python3
+import json, sys
+from pathlib import Path
+
+args = sys.argv[1:]
+if len(args) >= 3 and args[0] == "conversations" and args[1] == "clean":
+    sys.exit(0)
+Path({str(args_file)!r}).write_text(json.dumps(args), encoding="utf-8")
+print(json.dumps({{"conversation_id": "conv-w1", "model": "gemini-4-neon-high", "response": "written ok"}}))
+""",
+            encoding="utf-8",
+        )
+        stub.chmod(0o755)
+
+        with patch.dict(os.environ, {"AGY_BIN": str(stub)}):
+            res = run_subagent(
+                self.store,
+                to_cli="antigravity",
+                task="Write a file and run tests.",
+                cwd=str(self.tmp),
+                write=True,
+                model="gemini-4-neon-high",
+            )
+        self.assertEqual(res["exit_code"], 0)
+        self.assertEqual(res["content"], "written ok")
+        captured = json.loads(args_file.read_text(encoding="utf-8"))
+        self.assertIn("--sandbox", captured)
+        self.assertIn("--dangerously-skip-permissions", captured)
+        self.assertNotIn("accept-edits", captured)
+
+    def test_antigravity_denied_actions_fails_loudly(self) -> None:
+        stub = self.tmp / "fake_agy_denied.py"
+        stub.write_text(
+            """#!/usr/bin/env python3
+import json, sys
+
+args = sys.argv[1:]
+if len(args) >= 3 and args[0] == "conversations" and args[1] == "clean":
+    sys.exit(0)
+print(
+    json.dumps(
+        {
+            "conversation_id": "conv-denied",
+            "status": "SUCCESS",
+            "response": "",
+            "denied_actions": [{"action": "command", "display_name": "Bash"}],
+        }
+    )
+)
+print("jetski: no output produced — permission auto-denied", file=sys.stderr)
+""",
+            encoding="utf-8",
+        )
+        stub.chmod(0o755)
+
+        with patch.dict(os.environ, {"AGY_BIN": str(stub)}):
+            with self.assertRaises(XSessionError) as ctx:
+                run_subagent(
+                    self.store,
+                    to_cli="antigravity",
+                    task="Run a command in read-only mode.",
+                    cwd=str(self.tmp),
+                    write=False,
+                )
+        self.assertEqual(ctx.exception.exit_code, 1)
+        self.assertIn("Bash (command)", str(ctx.exception))
+        self.assertIn("permission auto-denied", str(ctx.exception))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -177,14 +177,16 @@ def parse_turns(log_path: Path, native_id: str | None = None) -> list[dict[str, 
     return [turn for _, turn in active_turns]
 
 
-def _extract_agy_json(stdout_text: str) -> tuple[str, str, str | None, list[dict[str, Any]]]:
+def _extract_agy_json(
+    stdout_text: str,
+) -> tuple[str, str, str | None, list[dict[str, Any]], list[dict[str, Any]]]:
     """Parse agy -p --output-format json output.
 
-    Returns (content, model, conversation_id, tool_calls).
+    Returns (content, model, conversation_id, tool_calls, denied_actions).
     """
     text = stdout_text.strip()
     if not text:
-        return "", "", None, []
+        return "", "", None, [], []
 
     objs: list[dict[str, Any]] = []
     try:
@@ -204,12 +206,13 @@ def _extract_agy_json(stdout_text: str) -> tuple[str, str, str | None, list[dict
                 continue
 
     if not objs:
-        return text, "", None, []
+        return text, "", None, [], []
 
     content = ""
     model = ""
     conv_id: str | None = None
     tool_calls: list[dict[str, Any]] = []
+    denied_actions: list[dict[str, Any]] = []
 
     for obj in objs:
         for cid_key in ("conversation_id", "conversationId", "session_id", "sessionId"):
@@ -228,8 +231,11 @@ def _extract_agy_json(stdout_text: str) -> tuple[str, str, str | None, list[dict
         tcs = obj.get("tool_calls") or obj.get("toolCalls")
         if isinstance(tcs, list):
             tool_calls.extend(tc for tc in tcs if isinstance(tc, dict))
+        denied = obj.get("denied_actions") or obj.get("deniedActions")
+        if isinstance(denied, list):
+            denied_actions.extend(da for da in denied if isinstance(da, dict))
 
-    return content, model, conv_id, tool_calls
+    return content, model, conv_id, tool_calls, denied_actions
 
 
 def run_delegate(
@@ -251,9 +257,11 @@ def run_delegate(
         "json",
         "--disable-slash-commands",
         "--sandbox",
-        "--mode",
-        "plan" if read_only else "accept-edits",
     ]
+    if read_only:
+        cmd.extend(["--mode", "plan"])
+    else:
+        cmd.append("--dangerously-skip-permissions")
     if model:
         cmd.extend(["--model", model])
     if effort:
@@ -279,18 +287,42 @@ def run_delegate(
             idle_timeout=idle_timeout,
             label=CLI_NAME,
         )
-        content, actual_model, conv_id, tool_calls = _extract_agy_json(proc_res.get("stdout", ""))
+        content, actual_model, conv_id, tool_calls, denied_actions = _extract_agy_json(
+            proc_res.get("stdout", "")
+        )
+        exit_code = int(proc_res.get("exit_code", 1))
+        stderr_text = str(proc_res.get("stderr", "")).strip()
+        error_text = ""
+        if denied_actions and not content:
+            labels = []
+            for da in denied_actions:
+                label = str(da.get("display_name") or da.get("action") or "unknown").strip()
+                action = str(da.get("action") or "").strip()
+                if action and action.lower() != label.lower():
+                    labels.append(f"{label} ({action})")
+                else:
+                    labels.append(label)
+            error_text = f"Antigravity headless mode auto-denied permission(s): {', '.join(labels)}."
+            if stderr_text:
+                error_text = f"{error_text} {stderr_text}"
+            if exit_code == 0:
+                exit_code = 1
+
         result.update(
             {
                 "content": content,
                 "model": actual_model or (model or ""),
                 "tool_calls": tool_calls,
-                "exit_code": int(proc_res.get("exit_code", 1)),
+                "exit_code": exit_code,
                 "timed_out": bool(proc_res.get("timed_out", False)),
-                "stderr": str(proc_res.get("stderr", "")),
+                "stderr": stderr_text,
                 "elapsed_s": proc_res.get("elapsed_s", 0.0),
             }
         )
+        if error_text:
+            result["error"] = error_text
+        if denied_actions:
+            result["denied_actions"] = denied_actions
     finally:
         if conv_id:
             try:

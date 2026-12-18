@@ -154,7 +154,7 @@ print(json.dumps({{
         self.assertIn("[delegated to antigravity] Review sync.py for edge cases", peer_pull["text"])
         self.assertIn("Reviewed code.", peer_pull["text"])
 
-        # Verify write=True passes accept-edits
+        # Verify write=True stays sandboxed while skipping interactive permission prompts
         delegate_task(
             self.store,
             sid,
@@ -164,7 +164,9 @@ print(json.dumps({{
             write=True,
         )
         invocations2 = [json.loads(line) for line in self.stub_log.read_text(encoding="utf-8").splitlines()]
-        self.assertIn("accept-edits", invocations2[2]["args"])
+        self.assertIn("--sandbox", invocations2[2]["args"])
+        self.assertIn("--dangerously-skip-permissions", invocations2[2]["args"])
+        self.assertNotIn("accept-edits", invocations2[2]["args"])
 
     def test_delegate_failure_preserves_partial_progress(self) -> None:
         fail_stub = self.tmp / "fail-agy.py"
