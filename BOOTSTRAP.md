@@ -192,6 +192,22 @@ Return a dict with:
 
 Prefer fast local cache files when the CLI maintains one; otherwise invoke the CLI's native model-listing subcommand. Never hardcode a static list of model names.
 
+### Optional Quota Discovery (`get_quota`)
+
+To let `xsession quota [--cli <cli>]` report 5h and weekly remaining balances across CLIs, optionally implement:
+
+```python
+def get_quota() -> dict[str, Any]: ...
+```
+
+Return a dict with:
+- `groups` (`list[dict]`): each group has `{"name": "<group_name>", "windows": [{"window": "5h" | "weekly", "remaining_pct": 0.0..100.0, "reset_at": "<ISO-8601 UTC or empty>", "reset_passed": bool}]}`
+- `source` (`str`): local log path or CLI command used to read quota
+- `updated_at` (`str`, optional): ISO-8601 timestamp of the snapshot
+- `error` (`str`, optional): diagnostic message if unavailable
+
+Prefer reading local session/telemetry files when available (zero network latency); mark `reset_passed: True` if a local snapshot's `reset_at` timestamp has already passed so stale readings never trigger false low-quota stops.
+
 ---
 
 ## Step 7: Report Summary

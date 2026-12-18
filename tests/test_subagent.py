@@ -9,6 +9,7 @@ import shutil
 import stat
 import sys
 import tempfile
+import time
 import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
@@ -385,6 +386,123 @@ print("jetski: no output produced — permission auto-denied", file=sys.stderr)
         self.assertEqual(ctx.exception.exit_code, 1)
         self.assertIn("Bash (command)", str(ctx.exception))
         self.assertIn("permission auto-denied", str(ctx.exception))
+
+    def test_cli_quota_reports_codex_and_antigravity_and_thresholds(self) -> None:
+        shutil.copy2(
+            XSESSION_ROOT / "adapters" / "codex.py",
+            self.store_root / "adapters" / "codex.py",
+        )
+        codex_sessions = self.tmp / "codex-sessions"
+        codex_sessions.mkdir()
+        future_ts = int(time.time()) + 7200
+        past_ts = int(time.time()) - 3600
+        rollout = codex_sessions / "rollout-2026-12-18T00-00-00-tid-1.jsonl"
+        rollout.write_text(
+            json.dumps(
+                {
+                    "timestamp": "2026-12-18T02:44:10Z",
+                    "type": "event_msg",
+                    "payload": {
+                        "type": "token_count",
+                        "rate_limits": {
+                            "primary": {"used_percent": 86.0, "window_minutes": 300, "resets_at": future_ts},
+                            "secondary": {"used_percent": 98.5, "window_minutes": 10080, "resets_at": future_ts},
+                        },
+                    },
+                }
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+
+        agy_stub = self.tmp / "fake_agy_usage.py"
+        agy_stub.write_text(
+            """#!/usr/bin/env python3
+import json, sys
+if sys.argv[1:3] == ["usage", "--json"]:
+    print(json.dumps({
+        "status": "SUCCESS",
+        "command": {
+            "name": "usage",
+            "data": {
+                "groups": [
+                    {
+                        "name": "Gemini Models",
+                        "buckets": [
+                            {"window": "5h", "remaining_fraction": 0.14, "reset_time": "2026-12-18T05:56:04Z"},
+                            {"window": "weekly", "remaining_fraction": 0.90, "reset_time": "2026-12-25T00:54:51Z"},
+                        ],
+                    },
+                    {
+                        "name": "Claude and GPT models",
+                        "buckets": [
+                            {"window": "5h", "remaining_fraction": 1.0, "reset_time": ""},
+                            {"window": "weekly", "remaining_fraction": 1.0, "reset_time": ""},
+                        ],
+                    },
+                ]
+            },
+        },
+    }))
+    sys.exit(0)
+sys.exit(1)
+""",
+            encoding="utf-8",
+        )
+        agy_stub.chmod(0o755)
+
+        with patch.dict(
+            os.environ,
+            {"CODEX_SESSIONS_DIR": str(codex_sessions), "AGY_BIN": str(agy_stub)},
+        ):
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = cli.main(["--root", str(self.store_root), "--json", "quota"])
+            self.assertEqual(rc, 0)
+            data = json.loads(buf.getvalue())
+            # Codex: 5h=14.0% (warn), weekly=1.5% (<=2% -> critical)
+            codex_grp = data["codex"]["groups"][0]
+            self.assertEqual(codex_grp["status"], "critical")
+            # AGY: Gemini 5h=14.0% (<=15% -> warn), Claude/GPT 100% -> ok
+            agy_groups = {g["name"]: g["status"] for g in data["antigravity"]["groups"]}
+            self.assertEqual(agy_groups["Gemini Models"], "warn")
+            self.assertEqual(agy_groups["Claude and GPT models"], "ok")
+
+            # Human-readable output
+            buf_txt = io.StringIO()
+            with redirect_stdout(buf_txt):
+                rc_txt = cli.main(["--root", str(self.store_root), "quota"])
+            self.assertEqual(rc_txt, 0)
+            txt = buf_txt.getvalue()
+            self.assertIn("[CRITICAL: stop now]", txt)
+            self.assertIn("[WARN: wrap up]", txt)
+            self.assertIn("[OK]", txt)
+
+            # Stale reset_at in the past must NOT trigger critical
+            rollout.write_text(
+                json.dumps(
+                    {
+                        "timestamp": "2026-12-18T00:00:00Z",
+                        "type": "event_msg",
+                        "payload": {
+                            "type": "token_count",
+                            "rate_limits": {
+                                "primary": {"used_percent": 99.0, "window_minutes": 300, "resets_at": past_ts},
+                                "secondary": {"used_percent": 20.0, "window_minutes": 10080, "resets_at": future_ts},
+                            },
+                        },
+                    }
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            buf_stale = io.StringIO()
+            with redirect_stdout(buf_stale):
+                rc_stale = cli.main(["--root", str(self.store_root), "--json", "quota", "--cli", "codex"])
+            self.assertEqual(rc_stale, 0)
+            stale_data = json.loads(buf_stale.getvalue())
+            self.assertEqual(stale_data["codex"]["groups"][0]["status"], "ok")
+            self.assertTrue(stale_data["codex"]["groups"][0]["windows"][0]["reset_passed"])
 
 
 if __name__ == "__main__":

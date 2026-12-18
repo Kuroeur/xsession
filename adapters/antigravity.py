@@ -404,3 +404,85 @@ def list_models() -> dict[str, Any]:
         res["error"] = err[:400] if err else f"exit code {proc.returncode}"
     return res
 
+
+def get_quota() -> dict[str, Any]:
+    """Query Antigravity 5h and weekly quota balances via `agy usage --json`."""
+    agy_bin = os.environ.get("AGY_BIN") or "agy"
+    try:
+        proc = subprocess.run(
+            [agy_bin, "usage", "--json"],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return {
+            "groups": [],
+            "source": f"{agy_bin} usage --json",
+            "error": str(exc),
+        }
+
+    text = (proc.stdout or "").strip()
+    if not text:
+        err = (proc.stderr or "").strip()
+        return {
+            "groups": [],
+            "source": f"{agy_bin} usage --json",
+            "error": err[:400] if err else f"exit code {proc.returncode}",
+        }
+
+    try:
+        data = json.loads(text)
+    except json.JSONDecodeError as exc:
+        return {
+            "groups": [],
+            "source": f"{agy_bin} usage --json",
+            "error": f"Failed to parse usage JSON: {exc}",
+        }
+
+    raw_groups = (
+        ((data.get("command") or {}).get("data") or {}).get("groups")
+        if isinstance(data, dict)
+        else None
+    )
+    groups: list[dict[str, Any]] = []
+    if isinstance(raw_groups, list):
+        for grp in raw_groups:
+            if not isinstance(grp, dict):
+                continue
+            gname = str(grp.get("name") or "Antigravity").strip()
+            windows: list[dict[str, Any]] = []
+            for bucket in grp.get("buckets") or []:
+                if not isinstance(bucket, dict):
+                    continue
+                wlabel = str(bucket.get("window") or bucket.get("name") or "").strip().lower()
+                if "5h" in wlabel or "five" in wlabel:
+                    wlabel = "5h"
+                elif "week" in wlabel or "7d" in wlabel:
+                    wlabel = "weekly"
+                frac = bucket.get("remaining_fraction")
+                if not isinstance(frac, (int, float)):
+                    continue
+                rem = round(max(0.0, min(100.0, float(frac) * 100.0)), 1)
+                reset_at = str(bucket.get("reset_time") or "").strip()
+                windows.append(
+                    {
+                        "window": wlabel or "unknown",
+                        "remaining_pct": rem,
+                        "reset_at": reset_at,
+                        "reset_passed": False,
+                    }
+                )
+            if windows:
+                groups.append({"name": gname, "windows": windows})
+
+    res: dict[str, Any] = {
+        "groups": groups,
+        "source": f"{agy_bin} usage --json",
+    }
+    if proc.returncode != 0 and not groups:
+        err = (proc.stderr or text).strip()
+        res["error"] = err[:400] if err else f"exit code {proc.returncode}"
+    return res
+

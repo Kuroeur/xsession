@@ -243,6 +243,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_models = sub.add_parser("models", help="Dynamically discover available model IDs from installed CLI adapters.")
     p_models.add_argument("--cli", default=None, help="Filter to a specific CLI adapter (e.g. codex, antigravity).")
 
+    p_quota = sub.add_parser("quota", help="Check 5h and weekly quota balances across installed CLI adapters.")
+    p_quota.add_argument("--cli", default=None, help="Filter to a specific CLI adapter (e.g. codex, antigravity).")
+
     return parser
 
 
@@ -478,6 +481,7 @@ def main(argv: list[str] | None = None) -> int:
                     "description": a.description,
                     "delegate": a.run_delegate is not None,
                     "models": a.list_models is not None,
+                    "quota": a.get_quota is not None,
                 }
                 for a in adapters.values()
             ]
@@ -551,6 +555,122 @@ def main(argv: list[str] | None = None) -> int:
                 return "\n\n".join(blocks)
 
             _emit(results, args.json, _fmt_models)
+            return 0
+
+        if cmd == "quota":
+            adapters = discover_adapters(store.adapters_dir)
+            if args.cli:
+                target_adapter = adapters.get(args.cli)
+                if target_adapter is None:
+                    raise XSessionError(
+                        f"No adapter found for CLI '{args.cli}'.",
+                        exit_code=3,
+                        details={"available_adapters": sorted(adapters.keys())},
+                    )
+                selected = [target_adapter]
+            else:
+                selected = list(adapters.values())
+
+            def _eval_group_status(windows: list[dict[str, Any]]) -> str:
+                status = "ok"
+                for w in windows:
+                    if w.get("reset_passed"):
+                        continue
+                    rem = w.get("remaining_pct")
+                    if not isinstance(rem, (int, float)):
+                        continue
+                    wname = str(w.get("window") or "").lower()
+                    if wname == "5h":
+                        if rem <= 5.0:
+                            return "critical"
+                        if rem <= 15.0:
+                            status = "warn"
+                    elif wname in {"weekly", "7d"}:
+                        if rem <= 2.0:
+                            return "critical"
+                        if rem <= 5.0:
+                            status = "warn"
+                return status
+
+            quota_results: dict[str, Any] = {}
+            for adapter in selected:
+                if adapter.get_quota is None:
+                    quota_results[adapter.cli_name] = {
+                        "groups": [],
+                        "source": "",
+                        "error": f"Adapter '{adapter.cli_name}' does not implement get_quota().",
+                    }
+                    continue
+                try:
+                    info = adapter.get_quota()
+                except Exception as exc:
+                    info = {"groups": [], "source": "", "error": str(exc)}
+                norm_groups: list[dict[str, Any]] = []
+                for grp in info.get("groups") or []:
+                    if not isinstance(grp, dict):
+                        continue
+                    wins = [w for w in (grp.get("windows") or []) if isinstance(w, dict)]
+                    norm_groups.append(
+                        {
+                            "name": str(grp.get("name") or adapter.cli_name),
+                            "status": _eval_group_status(wins),
+                            "windows": wins,
+                        }
+                    )
+                entry: dict[str, Any] = {
+                    "groups": norm_groups,
+                    "source": str(info.get("source") or ""),
+                }
+                if info.get("updated_at"):
+                    entry["updated_at"] = str(info["updated_at"])
+                if info.get("error"):
+                    entry["error"] = str(info["error"])
+                quota_results[adapter.cli_name] = entry
+
+            def _fmt_quota(data: dict[str, Any]) -> str:
+                if not data:
+                    return "(no adapters installed)"
+                status_tags = {
+                    "ok": "[OK]",
+                    "warn": "[WARN: wrap up]",
+                    "critical": "[CRITICAL: stop now]",
+                }
+                lines: list[str] = []
+                for cli_name, info in data.items():
+                    groups = info.get("groups") or []
+                    if not groups:
+                        err = info.get("error") or "no quota data"
+                        lines.append(f"{cli_name}: ({err})")
+                        continue
+                    for grp in groups:
+                        gname = grp.get("name", "")
+                        prefix = (
+                            cli_name
+                            if not gname or gname.lower() == cli_name.lower()
+                            else f"{cli_name} / {gname}"
+                        )
+                        parts: list[str] = []
+                        for w in grp.get("windows") or []:
+                            wlabel = str(w.get("window") or "window")
+                            rem = w.get("remaining_pct")
+                            rem_str = f"{rem:.1f}%" if isinstance(rem, (int, float)) else "?"
+                            reset_at = str(w.get("reset_at") or "")
+                            short_reset = (
+                                reset_at[:16] + "Z"
+                                if len(reset_at) >= 16 and reset_at.endswith("Z")
+                                else reset_at
+                            )
+                            if w.get("reset_passed"):
+                                parts.append(f"{wlabel} reset passed ({short_reset or 'stale'})")
+                            elif short_reset:
+                                parts.append(f"{wlabel} {rem_str} left (resets {short_reset})")
+                            else:
+                                parts.append(f"{wlabel} {rem_str} left")
+                        tag = status_tags.get(str(grp.get("status") or "ok"), "[OK]")
+                        lines.append(f"{prefix}: {' | '.join(parts)} {tag}")
+                return "\n".join(lines)
+
+            _emit(quota_results, args.json, _fmt_quota)
             return 0
 
     except XSessionError as exc:

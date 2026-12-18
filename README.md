@@ -95,6 +95,7 @@ Plain-text `xsession ...` works across every CLI via the shared `SKILL.md`. CLIs
 | `xsession delegate` | Delegate a subtask within the same `xsession` to another CLI (`--to <cli> --task "..."`, injects session context, writes to `transcript.jsonl`) |
 | `xsession subagent` | Run an isolated, stateless headless subagent (`--to <cli> [--model <m>] --task "..."`, no session context injected, logged to its own `subagents/<run_id>.jsonl`) |
 | `xsession models [--cli <cli>]` | Dynamically discover available `--model` IDs and defaults from installed CLI adapters |
+| `xsession quota [--cli <cli>]` | Check 5h and weekly quota balances across installed CLI adapters (`[OK]` / `[WARN]` / `[CRITICAL]`) |
 | `xsession save [name]` | Check for conflicts, capture & redact incremental native turns into `transcript.jsonl`, update `summary.md`, `meta.json`, and `index.json` |
 | `xsession list [--all \| --archived]` | List sessions from `index.json` (`active` only by default) |
 | `xsession rename <new-name>` | Rename the mounted session without changing its immutable ID |

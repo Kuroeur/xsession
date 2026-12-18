@@ -135,6 +135,15 @@ Use `xsession subagent` to offload well-scoped, self-contained subtasks to an is
 - **Parallel subagents**: Launch them in **one** shell command (`cmd1 > out1 & cmd2 > out2 & wait`) so the OS kernel waits for all of them to finish in a single blocking call with zero polling wakeups.
 - **Main-thread async work**: Only background a run (or a grouped `& ... wait` command) if you have independent main-thread work to do right now. If your host CLI notifies you automatically when background commands finish, rely on that notification; otherwise, finish your main-thread work first and do **one** long-timeout blocking wait to collect the result—**never** run polling loops (not even every few seconds or every minute), because every wakeup replays the entire main context and burns quota.
 
+**Quota Awareness & Clean Checkpointing**:
+- Before starting a major new phase or a batch of `delegate`/`subagent` runs, check balances across both your own CLI and the target CLI in one call:
+```bash
+~/.xsession/bin/xsession quota
+```
+- **Wrap up (`[WARN]`: 5h ≤ 15% or weekly ≤ 5%)**: Do **not** start a new phase, multi-file refactor, or heavy delegation batch. Finish and verify the current minimal atomic step so no half-edited/broken files remain, update `summary.md`, and report remaining quota + reset time.
+- **Hard stop (`[CRITICAL]`: 5h ≤ 5% or weekly ≤ 2%)**: Stop immediately regardless of remaining plan—only save state / `summary.md` and report remaining quota + reset time to the user.
+- **Target CLI low**: If a target CLI/model group hits `[WARN]` or `[CRITICAL]`, stop dispatching heavy work to that group; switch to another healthy model group/CLI or keep work local.
+
 **Routing & Task-Brief Rules**:
 - **Good candidates**: multi-file read-only searches/inventories, summarizing long logs, implementing bounded changes with explicit file paths and verification commands.
 - **Keep in the main session**: ambiguous requirements, architectural trade-offs, cross-module tightly coupled refactors, or root-cause debugging of subtle bugs.

@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import time
 from collections.abc import Generator, Iterable, Iterator
 from contextlib import closing
 from operator import attrgetter
@@ -440,4 +441,122 @@ def list_models() -> dict[str, Any]:
         "models": models,
         "default": default_model,
         "source": str(cache_path),
+    }
+
+
+def _read_tail_lines(path: Path, max_bytes: int = 524288) -> list[str]:
+    """Read up to the last max_bytes of a text file and return lines."""
+    try:
+        with path.open("rb") as fh:
+            fh.seek(0, os.SEEK_END)
+            size = fh.tell()
+            start = max(0, size - max_bytes)
+            fh.seek(start)
+            chunk = fh.read()
+    except OSError:
+        return []
+    text = chunk.decode("utf-8", errors="replace")
+    lines = text.splitlines()
+    if start > 0 and lines:
+        lines = lines[1:]  # Drop partial first line after mid-file seek
+    return lines
+
+
+def _format_unix_utc(ts_val: Any) -> tuple[str, bool]:
+    """Convert Unix seconds to ISO-8601 UTC string and whether it has passed."""
+    if not isinstance(ts_val, (int, float)) or ts_val <= 0:
+        return "", False
+    import datetime
+
+    dt = datetime.datetime.fromtimestamp(float(ts_val), tz=datetime.timezone.utc)
+    iso = dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+    return iso, float(ts_val) <= time.time()
+
+
+def get_quota() -> dict[str, Any]:
+    """Read the latest Codex 5h and weekly rate_limits snapshot from local rollout logs."""
+    sessions_dir = _sessions_dir()
+    if not sessions_dir.exists():
+        return {
+            "groups": [],
+            "source": str(sessions_dir),
+            "error": f"Codex sessions directory not found: {sessions_dir}",
+        }
+
+    candidates: list[tuple[float, Path]] = []
+    for path in sessions_dir.rglob("rollout-*.jsonl"):
+        try:
+            mtime = path.stat().st_mtime
+        except OSError:
+            continue
+        candidates.append((mtime, path))
+
+    if not candidates:
+        return {
+            "groups": [],
+            "source": str(sessions_dir),
+            "error": f"No Codex rollout logs found under {sessions_dir}",
+        }
+
+    candidates.sort(key=lambda item: item[0], reverse=True)
+    # Prefer the current thread's newest rollout if set in env, then fall back to newest overall.
+    env_tid = os.environ.get("CODEX_THREAD_ID") or os.environ.get("CODEX_SESSION_ID")
+    ordered_paths: list[Path] = []
+    if env_tid:
+        ordered_paths.extend(p for _, p in candidates if env_tid in p.name)
+    for _, p in candidates[:12]:
+        if p not in ordered_paths:
+            ordered_paths.append(p)
+
+    for log_path in ordered_paths:
+        for raw_line in reversed(_read_tail_lines(log_path)):
+            if "rate_limits" not in raw_line:
+                continue
+            try:
+                rec = json.loads(raw_line)
+            except json.JSONDecodeError:
+                continue
+            payload = rec.get("payload")
+            if not isinstance(payload, dict) or payload.get("type") != "token_count":
+                continue
+            rl = payload.get("rate_limits")
+            if not isinstance(rl, dict):
+                continue
+
+            windows: list[dict[str, Any]] = []
+            for key, default_label in (("primary", "5h"), ("secondary", "weekly")):
+                bucket = rl.get(key)
+                if not isinstance(bucket, dict):
+                    continue
+                used = bucket.get("used_percent")
+                if not isinstance(used, (int, float)):
+                    continue
+                win_mins = bucket.get("window_minutes")
+                if win_mins == 300:
+                    wlabel = "5h"
+                elif win_mins == 10080:
+                    wlabel = "weekly"
+                else:
+                    wlabel = default_label
+                reset_iso, reset_passed = _format_unix_utc(bucket.get("resets_at"))
+                rem = round(max(0.0, min(100.0, 100.0 - float(used))), 1)
+                windows.append(
+                    {
+                        "window": wlabel,
+                        "remaining_pct": rem,
+                        "reset_at": reset_iso,
+                        "reset_passed": reset_passed,
+                    }
+                )
+            if windows:
+                return {
+                    "groups": [{"name": "Codex", "windows": windows}],
+                    "source": str(log_path),
+                    "updated_at": str(rec.get("timestamp") or ""),
+                }
+
+    return {
+        "groups": [],
+        "source": str(sessions_dir),
+        "error": "No rate_limits snapshot found in recent Codex rollout logs.",
     }
