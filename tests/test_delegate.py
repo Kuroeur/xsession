@@ -134,9 +134,10 @@ print(json.dumps({{
         self.assertEqual(len(invocations), 2)
         run_inv, clean_inv = invocations
         self.assertEqual(run_inv["depth"], "1")
-        self.assertIn("--mode", run_inv["args"])
-        self.assertIn("plan", run_inv["args"])
         self.assertIn("--sandbox", run_inv["args"])
+        self.assertIn("--dangerously-skip-permissions", run_inv["args"])
+        self.assertNotIn("--mode", run_inv["args"])
+        self.assertIn("Mode: READ-ONLY.", run_inv["prompt"])
         self.assertIn("--model", run_inv["args"])
         self.assertIn("--effort", run_inv["args"])
         self.assertNotIn("-p", run_inv["args"])

@@ -251,17 +251,15 @@ def run_delegate(
     from xsession.delegate import run_managed_subprocess
 
     agy_bin = os.environ.get("AGY_BIN") or "agy"
+    _ = read_only  # agy ignores --mode plan when --disable-slash-commands is set; read-only is enforced via prompt while --sandbox isolates the subprocess.
     cmd = [
         agy_bin,
         "--output-format",
         "json",
         "--disable-slash-commands",
         "--sandbox",
+        "--dangerously-skip-permissions",
     ]
-    if read_only:
-        cmd.extend(["--mode", "plan"])
-    else:
-        cmd.append("--dangerously-skip-permissions")
     if model:
         cmd.extend(["--model", model])
     if effort:
