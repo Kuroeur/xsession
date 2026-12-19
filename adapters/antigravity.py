@@ -177,10 +177,28 @@ def parse_turns(log_path: Path, native_id: str | None = None) -> list[dict[str, 
     return [turn for _, turn in active_turns]
 
 
+_CONV_ID_KEYS = ("conversation_id", "conversationId", "session_id", "sessionId")
+
+
+def _find_conv_id(obj: dict[str, Any]) -> str | None:
+    for cid_key in _CONV_ID_KEYS:
+        val = obj.get(cid_key)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    for nested_key in ("init", "step_update", "result"):
+        nested = obj.get(nested_key)
+        if isinstance(nested, dict):
+            for cid_key in _CONV_ID_KEYS:
+                val = nested.get(cid_key)
+                if isinstance(val, str) and val.strip():
+                    return val.strip()
+    return None
+
+
 def _extract_agy_json(
     stdout_text: str,
 ) -> tuple[str, str, str | None, list[dict[str, Any]], list[dict[str, Any]]]:
-    """Parse agy -p --output-format json output.
+    """Parse agy -p --output-format stream-json (or legacy json) output.
 
     Returns (content, model, conversation_id, tool_calls, denied_actions).
     """
@@ -212,28 +230,67 @@ def _extract_agy_json(
     model = ""
     conv_id: str | None = None
     tool_calls: list[dict[str, Any]] = []
+    stream_tools: dict[int | str, dict[str, Any]] = {}
     denied_actions: list[dict[str, Any]] = []
 
     for obj in objs:
-        for cid_key in ("conversation_id", "conversationId", "session_id", "sessionId"):
-            val = obj.get(cid_key)
-            if isinstance(val, str) and val.strip():
-                conv_id = val.strip()
-                break
-        mval = obj.get("model") or obj.get("modelName")
-        if isinstance(mval, str) and mval.strip():
-            model = mval.strip()
-        for text_key in ("result", "response", "content", "text", "output"):
-            tval = obj.get(text_key)
-            if isinstance(tval, str) and tval.strip():
-                content = tval.strip()
-                break
+        found_cid = _find_conv_id(obj)
+        if found_cid:
+            conv_id = found_cid
+
+        init_obj = obj.get("init") if isinstance(obj.get("init"), dict) else None
+        res_obj = obj.get("result") if isinstance(obj.get("result"), dict) else None
+        step_obj = obj.get("step_update") if isinstance(obj.get("step_update"), dict) else None
+
+        for src in (obj, init_obj, res_obj):
+            if src is None:
+                continue
+            mval = src.get("model") or src.get("modelName")
+            if isinstance(mval, str) and mval.strip():
+                model = mval.strip()
+
+        if res_obj is not None:
+            for text_key in ("response", "content", "text", "output"):
+                tval = res_obj.get(text_key)
+                if isinstance(tval, str) and tval.strip():
+                    content = tval.strip()
+                    break
+            tcs = res_obj.get("tool_calls") or res_obj.get("toolCalls")
+            if isinstance(tcs, list):
+                tool_calls.extend(tc for tc in tcs if isinstance(tc, dict))
+            denied = res_obj.get("denied_actions") or res_obj.get("deniedActions")
+            if isinstance(denied, list):
+                denied_actions.extend(da for da in denied if isinstance(da, dict))
+        else:
+            for text_key in ("result", "response", "content", "text", "output"):
+                tval = obj.get(text_key)
+                if isinstance(tval, str) and tval.strip():
+                    content = tval.strip()
+                    break
+
         tcs = obj.get("tool_calls") or obj.get("toolCalls")
         if isinstance(tcs, list):
             tool_calls.extend(tc for tc in tcs if isinstance(tc, dict))
         denied = obj.get("denied_actions") or obj.get("deniedActions")
         if isinstance(denied, list):
             denied_actions.extend(da for da in denied if isinstance(da, dict))
+
+        if step_obj is not None and step_obj.get("step_type") == "tool":
+            info = step_obj.get("tool_info") if isinstance(step_obj.get("tool_info"), dict) else {}
+            tname = str(step_obj.get("tool_name") or info.get("name") or "").strip()
+            if tname:
+                entry: dict[str, Any] = {"name": tname}
+                if isinstance(info.get("parameters"), dict):
+                    entry["parameters"] = info["parameters"]
+                key: int | str = (
+                    step_obj["step_index"]
+                    if type(step_obj.get("step_index")) is int
+                    else f"{len(stream_tools)}:{tname}"
+                )
+                stream_tools[key] = entry
+
+    if not tool_calls and stream_tools:
+        tool_calls = list(stream_tools.values())
 
     return content, model, conv_id, tool_calls, denied_actions
 
@@ -255,7 +312,7 @@ def run_delegate(
     cmd = [
         agy_bin,
         "--output-format",
-        "json",
+        "stream-json",
         "--disable-slash-commands",
         "--sandbox",
         "--dangerously-skip-permissions",
@@ -267,6 +324,23 @@ def run_delegate(
     cmd.append(f"-p={prompt}")
 
     conv_id: str | None = None
+
+    def _on_stdout_line(line: str) -> None:
+        nonlocal conv_id
+        if conv_id is not None:
+            return
+        text = line.strip()
+        if not text:
+            return
+        try:
+            obj = json.loads(text)
+        except json.JSONDecodeError:
+            return
+        if isinstance(obj, dict):
+            found = _find_conv_id(obj)
+            if found:
+                conv_id = found
+
     result: dict[str, Any] = {
         "content": "",
         "model": model or "",
@@ -284,10 +358,13 @@ def run_delegate(
             stdin_text=None,
             idle_timeout=idle_timeout,
             label=CLI_NAME,
+            on_stdout_line=_on_stdout_line,
         )
-        content, actual_model, conv_id, tool_calls, denied_actions = _extract_agy_json(
+        content, actual_model, parsed_conv_id, tool_calls, denied_actions = _extract_agy_json(
             proc_res.get("stdout", "")
         )
+        if parsed_conv_id:
+            conv_id = parsed_conv_id
         exit_code = int(proc_res.get("exit_code", 1))
         stderr_text = str(proc_res.get("stderr", "")).strip()
         error_text = ""

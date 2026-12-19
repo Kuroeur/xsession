@@ -5,9 +5,12 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import signal
 import stat
+import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -210,6 +213,144 @@ sys.exit(1)
         self.assertTrue(turns[1]["meta"].get("partial"))
         self.assertIn("rate limit exceeded", turns[1]["content"])
         self.assertEqual(len(turns[1]["meta"].get("tool_calls", [])), 2)
+
+    def test_antigravity_stream_json_parsing_and_denied_actions(self) -> None:
+        args_file = self.tmp / "stream_args.json"
+        clean_log = self.tmp / "stream_clean.jsonl"
+        stub = self.tmp / "stream-agy.py"
+        stub.write_text(
+            f"""#!/usr/bin/env python3
+import json, os, sys
+from pathlib import Path
+
+args = sys.argv[1:]
+if args[:2] == ["conversations", "clean"]:
+    with open({str(clean_log)!r}, "a", encoding="utf-8") as fh:
+        fh.write(json.dumps(args) + "\\n")
+    sys.exit(0)
+
+Path({str(args_file)!r}).write_text(json.dumps(args), encoding="utf-8")
+if os.environ.get("FAKE_STREAM_DENIED") == "1":
+    print(json.dumps({{"event": "init", "conversation_id": "conv-sd-1", "init": {{"model": "gemini-4-hydrogen-low"}}}}))
+    print(json.dumps({{"event": "result", "result": {{"conversation_id": "conv-sd-1", "status": "SUCCESS", "response": "", "denied_actions": [{{"action": "command", "display_name": "Bash"}}]}}}}) )
+    sys.stderr.write("permission auto-denied\\n")
+    sys.exit(0)
+
+print(json.dumps({{"event": "init", "conversation_id": "conv-s-1", "init": {{"model": "gemini-4-hydrogen-low"}}}}))
+print(json.dumps({{"event": "step_update", "step_update": {{"conversation_id": "conv-s-1", "step_index": 2, "state": "ACTIVE", "step_type": "tool", "tool_name": "run_command", "tool_info": {{"name": "run_command", "parameters": {{"CommandLine": "echo hi"}}}}}}}}))
+print(json.dumps({{"event": "step_update", "step_update": {{"conversation_id": "conv-s-1", "step_index": 2, "state": "DONE", "step_type": "tool", "tool_name": "run_command", "tool_info": {{"name": "run_command", "parameters": {{"CommandLine": "echo hi"}}, "output": "hi"}}}}}}))
+print(json.dumps({{"event": "step_update", "step_update": {{"conversation_id": "conv-s-1", "step_index": 3, "state": "ACTIVE", "step_type": "agent_response", "text_delta": "DONE"}}}}))
+print(json.dumps({{"event": "result", "result": {{"conversation_id": "conv-s-1", "status": "SUCCESS", "response": "DONE\\n"}}}}))
+""",
+            encoding="utf-8",
+        )
+        stub.chmod(stub.stat().st_mode | stat.S_IEXEC)
+
+        created = self.store.create_session("stream-test", cwd=str(self.cwd), cli="codex")
+        with patch.dict(os.environ, {"AGY_BIN": str(stub)}):
+            res = delegate_task(
+                self.store,
+                created["id"],
+                to_cli="antigravity",
+                task="Run echo hi",
+                cwd=str(self.cwd),
+            )
+        captured_args = json.loads(args_file.read_text(encoding="utf-8"))
+        idx = captured_args.index("--output-format")
+        self.assertEqual(captured_args[idx + 1], "stream-json")
+        self.assertEqual(res["model"], "gemini-4-hydrogen-low")
+        self.assertEqual(res["content"], "DONE")
+        self.assertTrue(res["ephemeral"])
+        _, _, turns = self.store.read_turns(created["id"])
+        self.assertEqual(len(turns[1]["meta"]["tool_calls"]), 1)
+        self.assertEqual(turns[1]["meta"]["tool_calls"][0]["name"], "run_command")
+
+        with patch.dict(os.environ, {"AGY_BIN": str(stub), "FAKE_STREAM_DENIED": "1"}):
+            with self.assertRaises(XSessionError) as ctx:
+                delegate_task(
+                    self.store,
+                    created["id"],
+                    to_cli="antigravity",
+                    task="Trigger denial",
+                    cwd=str(self.cwd),
+                )
+        self.assertEqual(ctx.exception.exit_code, 1)
+        self.assertIn("Bash (command)", str(ctx.exception))
+        clean_calls = [json.loads(line) for line in clean_log.read_text(encoding="utf-8").splitlines()]
+        self.assertEqual(clean_calls[0], ["conversations", "clean", "--yes", "conv-s-1"])
+        self.assertEqual(clean_calls[1], ["conversations", "clean", "--yes", "conv-sd-1"])
+
+    def test_antigravity_idle_timeout_and_sigterm_clean_up_conversation(self) -> None:
+        clean_log = self.tmp / "interrupt_clean.jsonl"
+        ready_file = self.tmp / "stub_ready"
+        stub = self.tmp / "slow-stream-agy.py"
+        stub.write_text(
+            f"""#!/usr/bin/env python3
+import json, os, sys, time
+from pathlib import Path
+
+args = sys.argv[1:]
+if args[:2] == ["conversations", "clean"]:
+    with open({str(clean_log)!r}, "a", encoding="utf-8") as fh:
+        fh.write(json.dumps(args) + "\\n")
+    sys.exit(0)
+
+cid = os.environ.get("FAKE_CID", "temp-timeout-conv")
+print(json.dumps({{"event": "init", "conversation_id": cid, "init": {{"model": "gemini-4-neon-high"}}}}), flush=True)
+if os.environ.get("FAKE_READY_FILE"):
+    Path(os.environ["FAKE_READY_FILE"]).write_text(str(os.getpid()), encoding="utf-8")
+time.sleep(30)
+""",
+            encoding="utf-8",
+        )
+        stub.chmod(stub.stat().st_mode | stat.S_IEXEC)
+
+        # Case 1: idle timeout after init still cleans temp-timeout-conv
+        created = self.store.create_session("timeout-clean", cwd=str(self.cwd), cli="codex")
+        with patch.dict(os.environ, {"AGY_BIN": str(stub), "FAKE_CID": "temp-timeout-conv"}):
+            with self.assertRaises(XSessionError) as ctx:
+                delegate_task(
+                    self.store,
+                    created["id"],
+                    to_cli="antigravity",
+                    task="Slow task",
+                    cwd=str(self.cwd),
+                    idle_timeout=0.5,
+                )
+        self.assertEqual(ctx.exception.exit_code, 124)
+
+        # Case 2: external SIGTERM terminates child and runs finally cleanup (exit 143)
+        runner = (
+            "import importlib.util, sys\n"
+            f"sys.path.insert(0, {str(XSESSION_ROOT / 'lib')!r})\n"
+            f"spec = importlib.util.spec_from_file_location('agy_adp', {str(XSESSION_ROOT / 'adapters' / 'antigravity.py')!r})\n"
+            "mod = importlib.util.module_from_spec(spec)\n"
+            "spec.loader.exec_module(mod)\n"
+            f"mod.run_delegate(prompt='Slow task', cwd={str(self.cwd)!r}, idle_timeout=0.0)\n"
+        )
+        child_env = os.environ.copy()
+        child_env["AGY_BIN"] = str(stub)
+        child_env["FAKE_CID"] = "temp-sigterm-conv"
+        child_env["FAKE_READY_FILE"] = str(ready_file)
+        proc = subprocess.Popen([sys.executable, "-c", runner], env=child_env)
+        deadline = time.monotonic() + 5.0
+        while not ready_file.exists() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertTrue(ready_file.exists(), "stub never emitted init event")
+        # Wait briefly so run_managed_subprocess reads the flushed init line.
+        time.sleep(0.15)
+        proc.send_signal(signal.SIGTERM)
+        rc = proc.wait(timeout=10.0)
+        self.assertEqual(rc, 143)
+
+        clean_calls = [json.loads(line) for line in clean_log.read_text(encoding="utf-8").splitlines()]
+        self.assertEqual(
+            clean_calls,
+            [
+                ["conversations", "clean", "--yes", "temp-timeout-conv"],
+                ["conversations", "clean", "--yes", "temp-sigterm-conv"],
+            ],
+        )
 
 
 if __name__ == "__main__":

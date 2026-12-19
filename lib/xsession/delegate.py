@@ -10,6 +10,7 @@ import select
 import signal
 import subprocess
 import sys
+import threading
 import time
 import uuid
 from pathlib import Path
@@ -125,6 +126,19 @@ def run_managed_subprocess(
     )
 
     timed_out = False
+    prev_sigterm: Any = None
+    installed_sigterm = False
+    if threading.current_thread() is threading.main_thread():
+        try:
+            existing_sigterm = signal.getsignal(signal.SIGTERM)
+            if existing_sigterm != signal.SIG_IGN:
+                def _handle_sigterm(_signum: int, _frame: Any) -> None:
+                    raise SystemExit(128 + signal.SIGTERM)
+
+                prev_sigterm = signal.signal(signal.SIGTERM, _handle_sigterm)
+                installed_sigterm = True
+        except (OSError, ValueError):
+            installed_sigterm = False
     try:
         if stdin_text is not None and proc.stdin is not None:
             try:
@@ -204,6 +218,11 @@ def run_managed_subprocess(
                     stream.close()
                 except OSError:
                     pass
+        if installed_sigterm:
+            try:
+                signal.signal(signal.SIGTERM, prev_sigterm)
+            except (OSError, ValueError):
+                pass
 
 
 def _build_delegate_prompt(
