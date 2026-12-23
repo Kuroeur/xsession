@@ -315,6 +315,27 @@ print(json.dumps({{
                 rc3 = cli.main(["--root", str(self.store_root), "models", "--cli", "nonexistent"])
             self.assertEqual(rc3, 3)
 
+    def test_antigravity_commands_do_not_wait_on_inherited_stdin(self) -> None:
+        # The stub reads stdin to the end, so an inherited open pipe would block it.
+        read_fd, write_fd = os.pipe()
+        saved_stdin = os.dup(0)
+        os.dup2(read_fd, 0)
+        started = time.monotonic()
+        try:
+            adapter = cli.discover_adapters(self.store_root / "adapters")["antigravity"]
+            models = adapter.list_models()
+            adapter.get_quota()
+            result = run_subagent(
+                self.store, to_cli="antigravity", task="Summarize", cwd=str(self.cwd)
+            )
+        finally:
+            os.dup2(saved_stdin, 0)
+            for fd in (read_fd, write_fd, saved_stdin):
+                os.close(fd)
+        self.assertNotIn("error", models)
+        self.assertTrue(result["ephemeral"])
+        self.assertLess(time.monotonic() - started, 10.0)
+
     def test_antigravity_write_uses_sandbox_and_skip_permissions(self) -> None:
         args_file = self.tmp / "agy_write_args.json"
         stub = self.tmp / "fake_agy_write.py"

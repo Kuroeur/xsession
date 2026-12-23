@@ -404,6 +404,7 @@ def run_delegate(
                 clean = subprocess.run(
                     [agy_bin, "conversations", "clean", "--yes", conv_id],
                     cwd=cwd,
+                    stdin=subprocess.DEVNULL,
                     capture_output=True,
                     text=True,
                     timeout=15,
@@ -441,6 +442,7 @@ def list_models() -> dict[str, Any]:
     try:
         proc = subprocess.run(
             [agy_bin, "models"],
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
             timeout=15,
@@ -488,6 +490,7 @@ def get_quota() -> dict[str, Any]:
     try:
         proc = subprocess.run(
             [agy_bin, "usage", "--json"],
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
             timeout=15,
