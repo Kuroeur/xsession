@@ -246,6 +246,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_quota = sub.add_parser("quota", help="Check 5h and weekly quota balances across installed CLI adapters.")
     p_quota.add_argument("--cli", default=None, help="Filter to a specific CLI adapter (e.g. codex, antigravity).")
 
+    # Accept --json after the command too. SUPPRESS keeps a --json given before it.
+    for command in set(sub.choices.values()):
+        command.add_argument(
+            "--json", action="store_true", default=argparse.SUPPRESS, help="Output machine-readable JSON."
+        )
+
     return parser
 
 

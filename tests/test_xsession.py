@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import io
 import json
 import os
 import shutil
@@ -9,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from contextlib import redirect_stdout
 from pathlib import Path
 
 XSESSION_ROOT = Path(__file__).resolve().parent.parent
@@ -167,6 +169,23 @@ class XSessionTests(unittest.TestCase):
         tail_res = self.store.tail_turns(sid, count=1)
         self.assertEqual(len(tail_res["turns"]), 1)
         self.assertEqual(tail_res["turns"][0]["role"], "assistant")
+
+    def test_cli_accepts_json_before_and_after_the_command(self) -> None:
+        self.store.create_session("json-demo", cwd=str(self.repo), cli="antigravity")
+
+        def run(*argv: str) -> str:
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                self.assertEqual(cli_main(["--root", str(self.store_root), *argv]), 0)
+            return buf.getvalue()
+
+        for command in (["mount", "json-demo"], ["load", "json-demo"], ["list"]):
+            with self.subTest(command=command):
+                expected = json.loads(run("--json", *command))
+                self.assertEqual(json.loads(run(*command, "--json")), expected)
+                self.assertEqual(json.loads(run("--json", *command, "--json")), expected)
+                with self.assertRaises(json.JSONDecodeError):
+                    json.loads(run(*command))
 
     def test_cli_adapters_and_export(self) -> None:
         rc = cli_main(["--root", str(self.store_root), "adapters"])
