@@ -16,6 +16,7 @@ sys.path.insert(0, str(XSESSION_ROOT / "lib"))
 
 from xsession.adapter_base import discover_adapters
 from xsession.store import SessionStore
+from xsession.sync import bind_client, push_client
 
 THREAD = "019b0000-0000-7000-8000-000000000001"
 OTHER_THREAD = "019b0000-0000-7000-8000-000000000002"
@@ -53,7 +54,7 @@ class CodexAdapterTests(unittest.TestCase):
         self.adapter = discover_adapters(XSESSION_ROOT / "adapters")["codex"]
 
     def write_rollout(self, thread, *rows, cwd=None, mtime=None, day=11, segment=None,
-                      session_id=None):
+                      session_id=None, history_base=None):
         log_dir = self.sessions / "2026" / "12" / f"{day:02}"
         log_dir.mkdir(parents=True, exist_ok=True)
         suffix = f"_{segment}" if segment else ""
@@ -61,6 +62,12 @@ class CodexAdapterTests(unittest.TestCase):
         header = record("session_meta", 0, id=thread, cwd=str(cwd or self.cwd),
                         session_id=session_id or thread)
         header["timestamp"] = f"2026-12-{day:02}T03:00:00.000Z"
+        if history_base:
+            base_segment, end_ordinal = history_base
+            header["ordinal"] = end_ordinal
+            header["payload"]["history_base"] = {
+                "thread_id": base_segment, "end_ordinal_exclusive": end_ordinal,
+            }
         self.append_records(path, header, *rows)
         if mtime is not None:
             os.utime(path, (mtime, mtime))
@@ -182,6 +189,71 @@ class CodexAdapterTests(unittest.TestCase):
         grown = self.adapter.parse_turns(latest)
         self.assertEqual(grown[:-1], turns)
         self.assertEqual(grown[-1]["content"], "Five")
+
+    def test_rewind_discards_superseded_turns_and_preserves_ids(self):
+        first = self.write_rollout(
+            THREAD, message("user", "One", 1), message("assistant", "Two", 2),
+            message("user", "Discarded prompt", 3), message("assistant", "Discarded reply", 4),
+        )
+        before = self.adapter.parse_turns(first)
+        self.assertEqual(len(before), 4)
+        latest = self.write_rollout(
+            THREAD, message("user", "Edited prompt", 4), message("assistant", "New reply", 5),
+            day=12, segment=SEGMENT_2, history_base=(THREAD, 3),
+        )
+        turns = self.adapter.parse_turns(latest)
+        self.assertEqual(turns, self.adapter.parse_turns(first, THREAD))
+        self.assertEqual([turn["content"] for turn in turns],
+                         ["One", "Two", "Edited prompt", "New reply"])
+        self.assertEqual(turns[:2], before[:2])
+        self.assertEqual([turn["turn_id"] for turn in turns[2:]],
+                         [f"codex:{THREAD}:{SEGMENT_2}/{ordinal}" for ordinal in (4, 5)])
+
+    def test_repeated_rewinds_follow_segment_chain(self):
+        self.write_rollout(THREAD, message("user", "One", 1), message("user", "Discarded A", 2))
+        self.write_rollout(THREAD, message("user", "Two", 3), message("user", "Discarded B", 4),
+                           day=12, segment=SEGMENT_2, history_base=(THREAD, 2))
+        latest = self.write_rollout(THREAD, message("user", "Three", 5),
+                                    day=13, segment=SEGMENT_3, history_base=(SEGMENT_2, 4))
+        self.assertEqual([turn["content"] for turn in self.adapter.parse_turns(latest)],
+                         ["One", "Two", "Three"])
+
+    def test_rewind_past_an_earlier_segment_drops_that_segment(self):
+        self.write_rollout(THREAD, message("user", "One", 1), message("user", "Discarded A", 2),
+                           message("user", "Discarded B", 3))
+        self.write_rollout(THREAD, message("user", "Discarded C", 4),
+                           day=12, segment=SEGMENT_2, history_base=(THREAD, 3))
+        latest = self.write_rollout(THREAD, message("user", "Two", 3),
+                                    day=13, segment=SEGMENT_3, history_base=(THREAD, 2))
+        self.assertEqual([turn["content"] for turn in self.adapter.parse_turns(latest)],
+                         ["One", "Two"])
+
+    def test_rewind_with_missing_base_segment_keeps_earlier_history(self):
+        self.write_rollout(THREAD, message("user", "One", 1), message("user", "Two", 2),
+                           message("user", "Discarded", 9))
+        latest = self.write_rollout(THREAD, message("user", "Three", 7),
+                                    day=13, segment=SEGMENT_3, history_base=(SEGMENT_2, 6))
+        self.assertEqual([turn["content"] for turn in self.adapter.parse_turns(latest)],
+                         ["One", "Two", "Three"])
+
+    def test_push_removes_rewound_turns_from_transcript(self):
+        self.write_rollout(THREAD, message("user", "One", 1), message("user", "Discarded", 2))
+        store_root = self.temp / "store"
+        adapter_dir = store_root / "adapters"
+        adapter_dir.mkdir(parents=True)
+        shutil.copy2(XSESSION_ROOT / "adapters" / "codex.py", adapter_dir)
+        store = SessionStore(root=store_root)
+        session_id = store.create_session("codex-rewind", cwd=str(self.cwd), cli="codex")["id"]
+        bind_client(store, session_id, "codex", THREAD)
+        results = [push_client(store, "codex", THREAD)]
+        self.write_rollout(THREAD, message("user", "Edited", 3),
+                           day=12, segment=SEGMENT_2, history_base=(THREAD, 2))
+        results += [push_client(store, "codex", THREAD) for _ in range(2)]
+        self.assertEqual([(result["added"], result["rewound"]) for result in results],
+                         [(2, 0), (1, 1), (0, 0)])
+        _, _, turns = store.read_turns(session_id)
+        self.assertEqual([turn["content"] for turn in turns if turn["role"] == "user"],
+                         ["One", "Edited"])
 
     def test_parse_explicit_path_outside_configured_session_root(self):
         first = self.write_rollout(THREAD, message("user", "First", 1))

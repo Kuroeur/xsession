@@ -51,6 +51,7 @@ class _Rollout(NamedTuple):
     cwd: str | None
     started_at: str
     mtime: float
+    history_base: tuple[str, int] | None
 
 
 def _sessions_dir() -> Path:
@@ -70,6 +71,17 @@ def _records(log_path: Path) -> Generator[tuple[int, dict[str, Any], dict[str, A
                 continue
             if isinstance(record, dict) and isinstance(payload := record.get("payload"), dict):
                 yield line_number, record, payload
+
+
+def _history_base(header: dict[str, Any]) -> tuple[str, int] | None:
+    """Return the segment a rollout branches from and the first ordinal it discards."""
+    base = header.get("history_base")
+    if not isinstance(base, dict):
+        return None
+    segment_id, end_ordinal = base.get("thread_id"), base.get("end_ordinal_exclusive")
+    if not isinstance(segment_id, str) or type(end_ordinal) is not int:
+        return None
+    return segment_id.lower(), end_ordinal
 
 
 def _read_rollout(path: Path) -> _Rollout:
@@ -92,6 +104,7 @@ def _read_rollout(path: Path) -> _Rollout:
     return _Rollout(
         path, thread_id.lower() if thread_id else None, segment_id,
         cwd if isinstance(cwd, str) and cwd else None, started_at, path.stat().st_mtime,
+        _history_base(header),
     )
 
 
@@ -195,12 +208,39 @@ def _thread_rollouts(anchor: _Rollout) -> list[_Rollout]:
     return sorted(rollouts, key=lambda rollout: (rollout.started_at, rollout.path))
 
 
+def _active_segments(rollouts: list[_Rollout]) -> dict[Path, int | None]:
+    """Map each rollout on the active timeline to its exclusive ordinal limit.
+
+    Codex rewinds by starting a segment whose history_base cuts off the end of an older
+    segment, which stays on disk. Walk back from the newest segment to find what is still
+    active. A segment without a usable history_base continues the previous one.
+    """
+    by_segment: dict[str, int] = {}
+    for index, rollout in enumerate(rollouts):
+        by_segment.setdefault((rollout.segment_id or rollout.thread_id or "").lower(), index)
+
+    active: dict[Path, int | None] = {}
+    index, limit = len(rollouts) - 1, None
+    while index >= 0 and rollouts[index].path not in active:
+        rollout = rollouts[index]
+        active[rollout.path] = limit
+        index -= 1
+        if rollout.history_base is None:
+            limit = None
+            continue
+        base_segment, end_ordinal = rollout.history_base
+        limit = end_ordinal if limit is None else min(limit, end_ordinal)
+        index = by_segment.get(base_segment, index)
+    return active
+
+
 def parse_turns(log_path: Path, native_id: str | None = None) -> list[dict[str, Any]]:
-    """Parse all available segments of a Codex thread in rollout start order."""
+    """Parse the active timeline of a Codex thread in rollout start order."""
     anchor = _read_rollout(log_path.resolve())
     thread_id = native_id.lower() if native_id else anchor.thread_id or log_path.stem
     rollouts = _thread_rollouts(anchor) if thread_id == anchor.thread_id else [anchor]
 
+    active = _active_segments(rollouts)
     turns: list[dict[str, Any]] = []
     has_base_rollout = False
     for rollout in rollouts:
@@ -213,13 +253,19 @@ def parse_turns(log_path: Path, native_id: str | None = None) -> list[dict[str, 
         if segment_id:
             # Continued rollouts can reuse ordinals from older segments.
             prefix += f"{segment_id}/"
-        turns.extend(_parse_rollout(rollout.path, prefix))
+        if rollout.path in active:
+            turns.extend(_parse_rollout(rollout.path, prefix, active[rollout.path]))
     return turns
 
 
-def _parse_rollout(log_path: Path, turn_id_prefix: str) -> Iterator[dict[str, Any]]:
+def _parse_rollout(
+    log_path: Path, turn_id_prefix: str, end_ordinal: int | None = None,
+) -> Iterator[dict[str, Any]]:
     model = None
     for line_number, record, payload in _records(log_path):
+        ordinal = record.get("ordinal")
+        if end_ordinal is not None and type(ordinal) is int and ordinal >= end_ordinal:
+            break
         record_type = record.get("type")
         if record_type == "turn_context":
             model = payload.get("model")
@@ -256,7 +302,6 @@ def _parse_rollout(log_path: Path, turn_id_prefix: str) -> Iterator[dict[str, An
 
         if role == "assistant" and isinstance(model, str) and model:
             meta["model"] = model
-        ordinal = record.get("ordinal")
         sequence = str(ordinal) if type(ordinal) is int else f"line-{line_number}"
         yield {
             "turn_id": f"{turn_id_prefix}{sequence}",
