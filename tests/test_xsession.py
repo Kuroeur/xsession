@@ -18,7 +18,7 @@ sys.path.insert(0, str(XSESSION_ROOT / "lib"))
 
 from xsession.cli import main as cli_main  # noqa: E402
 from xsession.redact import redact_text  # noqa: E402
-from xsession.store import SessionStore, XSessionError  # noqa: E402
+from xsession.store import SessionStore, XSessionError, parse_summary_slots  # noqa: E402
 
 
 class XSessionTests(unittest.TestCase):
@@ -190,6 +190,108 @@ class XSessionTests(unittest.TestCase):
     def test_cli_adapters_and_export(self) -> None:
         rc = cli_main(["--root", str(self.store_root), "adapters"])
         self.assertEqual(rc, 0)
+
+    def test_per_client_summary_slots_no_cross_conflict_and_legacy_transition(self) -> None:
+        created = self.store.create_session("slotted-demo", cwd=str(self.repo), cli="antigravity")
+        sid = created["id"]
+        sdir = self.store.session_dir(sid)
+
+        # Simulate an existing legacy unslotted summary.md
+        legacy_md = "# slotted-demo\n\n## Goal\nLegacy single summary.\n"
+        (sdir / "summary.md").write_text(legacy_md, encoding="utf-8")
+
+        # Client A saves -> transitions legacy file to slotted format
+        save_a1 = self.store.save_session(
+            query=sid,
+            summary_text="# slotted-demo\n\n## Goal\nClient A initial plan.\n",
+            cli="antigravity",
+            cwd=str(self.repo),
+            native_id="conv-a",
+            summary_only=True,
+        )
+        self.assertEqual(save_a1["slot"], "antigravity:conv-a")
+        hash_a1 = save_a1["base_hash"]
+
+        # Client B mounts (sees Client A's slot) and saves to its own slot
+        mount_b = self.store.mount_session(sid, cwd=str(self.repo), cli="codex", native_id="thread-b")
+        self.assertIn("Client A initial plan.", mount_b["summary"])
+        self.assertEqual(len(mount_b["summary_slots"]), 1)
+
+        save_b1 = self.store.save_session(
+            query=sid,
+            summary_text="# slotted-demo\n\n## Goal\nClient B implemented feature X.\n",
+            cli="codex",
+            cwd=str(self.repo),
+            native_id="thread-b",
+            base_hash=mount_b["base_hash"],
+            summary_only=True,
+        )
+        self.assertEqual(save_b1["slot"], "codex:thread-b")
+        hash_b1 = save_b1["base_hash"]
+
+        # Client A saves again using its original slot hash WITHOUT re-mounting -> NO conflict!
+        save_a2 = self.store.save_session(
+            query=sid,
+            summary_text="# slotted-demo\n\n## Goal\nClient A verified feature X.\n",
+            cli="antigravity",
+            cwd=str(self.repo),
+            native_id="conv-a",
+            base_hash=hash_a1,
+            summary_only=True,
+        )
+        self.assertNotEqual(save_a2["base_hash"], hash_a1)
+
+        # Both slots coexist in a single summary.md, newest first (Client A was updated last)
+        raw_md = (sdir / "summary.md").read_text(encoding="utf-8")
+        slots = parse_summary_slots(raw_md)
+        self.assertEqual(set(slots.keys()), {"antigravity:conv-a", "codex:thread-b"})
+        self.assertIn("Client A verified feature X.", slots["antigravity:conv-a"]["body"])
+        self.assertIn("Client B implemented feature X.", slots["codex:thread-b"]["body"])
+        self.assertLess(raw_md.index("antigravity:conv-a"), raw_md.index("codex:thread-b"))
+
+        # index.json summary_line reflects the newest slot's Goal
+        listed = self.store.list_sessions("active")
+        self.assertEqual(listed[0]["summary_line"], "Client A verified feature X.")
+
+        # Client B saving with its own hash still succeeds without conflict
+        save_b2 = self.store.save_session(
+            query=sid,
+            summary_text="# slotted-demo\n\n## Goal\nClient B added tests.\n",
+            cli="codex",
+            cwd=str(self.repo),
+            native_id="thread-b",
+            base_hash=hash_b1,
+            summary_only=True,
+        )
+        self.assertNotEqual(save_b2["base_hash"], hash_b1)
+
+        # Stale hash for Client A's OWN slot still raises conflict (exit code 2)
+        with self.assertRaises(XSessionError) as ctx:
+            self.store.save_session(
+                query=sid,
+                summary_text="# slotted-demo\n\n## Goal\nStale overwrite.\n",
+                cli="antigravity",
+                cwd=str(self.repo),
+                native_id="conv-a",
+                base_hash=hash_a1,
+                summary_only=True,
+            )
+        self.assertEqual(ctx.exception.exit_code, 2)
+
+        # Removing Client B's slot preserves Client A's slot and updates index summary_line
+        rem_b = self.store.remove_summary_slot(sid, "codex:thread-b")
+        self.assertTrue(rem_b["removed"])
+        self.assertEqual(rem_b["remaining_slots"], 1)
+        remaining_slots = parse_summary_slots((sdir / "summary.md").read_text(encoding="utf-8"))
+        self.assertEqual(list(remaining_slots.keys()), ["antigravity:conv-a"])
+        self.assertEqual(self.store.list_sessions("active")[0]["summary_line"], "Client A verified feature X.")
+
+        # Removing the last slot empties summary.md and clears summary_line
+        rem_a = self.store.remove_summary_slot(sid, "antigravity:conv-a")
+        self.assertTrue(rem_a["removed"])
+        self.assertEqual(rem_a["remaining_slots"], 0)
+        self.assertEqual((sdir / "summary.md").read_text(encoding="utf-8"), "")
+        self.assertEqual(self.store.list_sessions("active")[0]["summary_line"], "")
 
 
 if __name__ == "__main__":

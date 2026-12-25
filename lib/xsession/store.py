@@ -2,21 +2,29 @@
 
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import json
 import os
 import tempfile
 import time
 import uuid
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
 from .adapter_base import discover_adapters
 from .git_info import compute_git_drift, get_git_state
 from .redact import redact_text
 
 DEFAULT_ROOT = Path.home() / ".xsession"
+DEFAULT_MAX_PULL_CHARS = 6000
+
+SLOT_START_PREFIX = "<!-- xsession:slot "
+SLOT_END_MARKER = "<!-- /xsession:slot -->"
+SLOT_HEADER_PREFIX = "> **Session Slot** | "
+_INITIAL_SUMMARY_MARKER = "(Not yet saved.)"
 
 
 class XSessionError(Exception):
@@ -70,12 +78,286 @@ def atomic_write_json(path: Path, payload: Any) -> None:
     atomic_write_text(path, json.dumps(payload, indent=2, ensure_ascii=False) + "\n")
 
 
+def _sanitize_slot_body(body: str) -> str:
+    """Strip bare slot marker lines so user/model text cannot break slot parsing."""
+    cleaned_lines: list[str] = []
+    for line in body.strip().splitlines():
+        stripped = line.strip()
+        if stripped == SLOT_END_MARKER:
+            continue
+        if stripped.startswith(SLOT_START_PREFIX) and stripped.endswith(" -->"):
+            continue
+        if stripped.startswith(SLOT_HEADER_PREFIX) and not cleaned_lines:
+            continue
+        cleaned_lines.append(line)
+    return "\n".join(cleaned_lines).strip()
+
+
+def parse_summary_slots(summary_text: str) -> dict[str, dict[str, Any]]:
+    """Parse per-client slots embedded in summary.md.
+
+    Returns a dict keyed by client key (`cli:native_id`). Legacy unslotted
+    summary files return an empty dict.
+    """
+    slots: dict[str, dict[str, Any]] = {}
+    lines = summary_text.splitlines()
+    i = 0
+    n = len(lines)
+    while i < n:
+        stripped = lines[i].strip()
+        if stripped.startswith(SLOT_START_PREFIX) and stripped.endswith(" -->"):
+            raw_meta = stripped[len(SLOT_START_PREFIX) : -len(" -->")].strip()
+            try:
+                meta = json.loads(raw_meta)
+            except json.JSONDecodeError:
+                i += 1
+                continue
+            if not isinstance(meta, dict) or not isinstance(meta.get("client"), str) or not meta["client"].strip():
+                i += 1
+                continue
+
+            body_lines: list[str] = []
+            i += 1
+            if i < n and lines[i].strip().startswith(SLOT_HEADER_PREFIX):
+                i += 1
+            closed = False
+            while i < n:
+                if lines[i].strip() == SLOT_END_MARKER:
+                    closed = True
+                    i += 1
+                    break
+                body_lines.append(lines[i])
+                i += 1
+            if not closed:
+                continue
+
+            client_key = meta["client"].strip()
+            slot_entry: dict[str, Any] = {
+                "client": client_key,
+                "cli": str(meta.get("cli") or ""),
+                "native_id": str(meta.get("native_id") or ""),
+                "updated_at": str(meta.get("updated_at") or ""),
+                "saved_at_line": int(meta["saved_at_line"]) if isinstance(meta.get("saved_at_line"), int) else 0,
+                "cwd": str(meta.get("cwd") or ""),
+                "git_branch": str(meta.get("git_branch") or ""),
+                "git_head": str(meta.get("git_head") or ""),
+                "body": "\n".join(body_lines).strip(),
+            }
+            slots[client_key] = slot_entry
+            continue
+        i += 1
+    return slots
+
+
+def _sorted_slots(slots: dict[str, dict[str, Any]]) -> list[dict[str, Any]]:
+    return sorted(slots.values(), key=lambda s: str(s.get("updated_at") or ""), reverse=True)
+
+
+def _parse_iso_ts(ts: str) -> datetime | None:
+    if not ts:
+        return None
+    try:
+        dt = datetime.fromisoformat(ts.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(timezone.utc)
+    except ValueError:
+        return None
+
+
+def summary_slot_metadata(slots: dict[str, dict[str, Any]]) -> list[dict[str, Any]]:
+    """Return sorted per-slot metadata without body text."""
+    return [
+        {
+            "client": s["client"],
+            "cli": s.get("cli", ""),
+            "native_id": s.get("native_id", ""),
+            "updated_at": s.get("updated_at", ""),
+            "saved_at_line": int(s.get("saved_at_line", 0)),
+            "cwd": s.get("cwd", ""),
+            "git_branch": s.get("git_branch", ""),
+            "git_head": s.get("git_head", ""),
+        }
+        for s in _sorted_slots(slots)
+    ]
+
+
+def render_summary_slots(slots: dict[str, dict[str, Any]]) -> str:
+    """Render per-client summary slots into a single summary.md document."""
+    if not slots:
+        return ""
+    blocks: list[str] = []
+    for slot in _sorted_slots(slots):
+        meta_obj = {
+            "client": slot["client"],
+            "cli": slot.get("cli", ""),
+            "native_id": slot.get("native_id", ""),
+            "updated_at": slot.get("updated_at", ""),
+            "saved_at_line": int(slot.get("saved_at_line", 0)),
+            "cwd": slot.get("cwd", ""),
+            "git_branch": slot.get("git_branch", ""),
+            "git_head": slot.get("git_head", ""),
+        }
+        marker = f"{SLOT_START_PREFIX}{json.dumps(meta_obj, ensure_ascii=False)} -->"
+        header_parts = [
+            f"**Client:** `{slot['client']}`",
+            f"**Updated:** `{slot.get('updated_at') or 'unknown'}`",
+        ]
+        branch = str(slot.get("git_branch") or "").strip()
+        head = str(slot.get("git_head") or "").strip()
+        if branch or head:
+            git_label = f"{branch}@{head}" if (branch and head) else (branch or head)
+            header_parts.append(f"**Git:** `{git_label}`")
+        header_line = f"{SLOT_HEADER_PREFIX}{' | '.join(header_parts)}"
+        body = _sanitize_slot_body(str(slot.get("body") or ""))
+        if body:
+            block = f"{marker}\n{header_line}\n\n{body}\n{SLOT_END_MARKER}"
+        else:
+            block = f"{marker}\n{header_line}\n{SLOT_END_MARKER}"
+        blocks.append(block)
+    return "\n\n---\n\n".join(blocks) + "\n"
+
+
+def _read_transcript_lines(transcript_path: Path) -> list[dict[str, Any]]:
+    if not transcript_path.exists():
+        return []
+    records: list[dict[str, Any]] = []
+    with transcript_path.open("r", encoding="utf-8") as fh:
+        for raw in fh:
+            line = raw.strip()
+            if not line:
+                continue
+            try:
+                rec = json.loads(line)
+                if isinstance(rec, dict):
+                    records.append(rec)
+            except json.JSONDecodeError:
+                continue
+    return records
+
+
+def _is_same_client(rec: dict[str, Any], client_key: str) -> bool:
+    if rec.get("client") == client_key:
+        return True
+    tid = str(rec.get("turn_id", ""))
+    return tid.startswith(f"{client_key}:")
+
+
+def _format_pull_turn(rec: dict[str, Any]) -> str | None:
+    role = str(rec.get("role", ""))
+    cli = str(rec.get("cli", "unknown"))
+    content = str(rec.get("content", "") or "").strip()
+    meta = rec.get("meta") or {}
+
+    if role == "system":
+        if meta.get("event") == "rewind" and content:
+            return f"SYSTEM: {content}"
+        return None
+    if role == "tool":
+        return None
+    if role == "user":
+        if not content:
+            return None
+        return f"USER ({cli}): {content}"
+    if role == "assistant":
+        tool_calls = meta.get("tool_calls") or []
+        tool_names = [str(tc.get("name", "?")) for tc in tool_calls if isinstance(tc, dict)]
+        tool_suffix = f" [tools: {', '.join(tool_names)}]" if tool_names else ""
+        if not content and not tool_suffix:
+            return None
+        if not content:
+            return f"ASSISTANT ({cli}):{tool_suffix}"
+        return f"ASSISTANT ({cli}): {content}{tool_suffix}"
+    return None
+
+
+def _format_turns_window(
+    records: list[dict[str, Any]],
+    *,
+    exclude_client: str | None = None,
+    max_chars: int = DEFAULT_MAX_PULL_CHARS,
+    header: str = "",
+    omitted_notice: str = "(... older turns omitted; run 'xsession tail' for full history)",
+) -> dict[str, Any]:
+    """Format a slice of transcript records into a capped text window."""
+    formatted_blocks: list[str] = []
+    peer_tool_counts: dict[str, int] = {}
+    peer_has_reply: set[str] = set()
+    for rec in records:
+        if exclude_client and _is_same_client(rec, exclude_client):
+            continue
+        r_cli = str(rec.get("cli", "unknown"))
+        r_role = str(rec.get("role", ""))
+        if r_role == "tool":
+            peer_tool_counts[r_cli] = peer_tool_counts.get(r_cli, 0) + 1
+        elif r_role == "assistant" and str(rec.get("content", "") or "").strip():
+            peer_has_reply.add(r_cli)
+        block = _format_pull_turn(rec)
+        if block:
+            formatted_blocks.append(block)
+
+    for peer_cli, tool_cnt in peer_tool_counts.items():
+        if peer_cli not in peer_has_reply:
+            formatted_blocks.append(
+                f"SYSTEM: [xsession] {peer_cli} recorded {tool_cnt} tool step(s) without a final reply yet "
+                "(in progress or interrupted); run 'xsession tail' to inspect."
+            )
+
+    if not formatted_blocks:
+        return {"count": 0, "shown": 0, "truncated": False, "text": ""}
+
+    selected: list[str] = []
+    used_chars = (len(header) + 1) if header else 0
+    truncated = False
+    for block in reversed(formatted_blocks):
+        block_len = len(block) + 2
+        if selected and used_chars + block_len > max_chars:
+            truncated = True
+            break
+        if not selected and used_chars + block_len > max_chars:
+            budget = max(200, max_chars - used_chars - 40)
+            selected.append(block[:budget] + "... [truncated]")
+            truncated = len(formatted_blocks) > 1
+            break
+        selected.append(block)
+        used_chars += block_len
+    selected.reverse()
+
+    lines: list[str] = []
+    if header:
+        lines.append(header)
+    if truncated and omitted_notice:
+        lines.append(omitted_notice)
+    lines.extend(selected)
+    return {
+        "count": len(formatted_blocks),
+        "shown": len(selected),
+        "truncated": truncated,
+        "text": "\n\n".join(lines),
+    }
+
+
+def _infer_native_id_from_turns(cli: str, raw_turns: list[dict[str, Any]]) -> str | None:
+    prefix = f"{cli}:"
+    for turn in raw_turns:
+        tid = str(turn.get("turn_id", ""))
+        if tid.startswith(prefix):
+            rest = tid[len(prefix) :]
+            parts = rest.split(":", 1)
+            if len(parts) == 2 and parts[0].strip():
+                return parts[0].strip()
+    return None
+
+
 def _extract_summary_line(summary_text: str) -> str:
-    """Extract a short one-line description from summary.md."""
+    """Extract a short one-line description from summary.md (newest slot if slotted)."""
+    slots = parse_summary_slots(summary_text)
+    source_text = _sorted_slots(slots)[0].get("body", "") if slots else summary_text
+
     in_goal = False
-    for raw in summary_text.splitlines():
+    for raw in source_text.splitlines():
         line = raw.strip()
-        if not line:
+        if not line or line.startswith("<!--"):
             continue
         if line.lower().startswith("## goal") or line.lower().startswith("## current goal"):
             in_goal = True
@@ -88,9 +370,15 @@ def _extract_summary_line(summary_text: str) -> str:
             cleaned = line.lstrip("-* ").strip()
             if cleaned and not cleaned.startswith("("):
                 return cleaned[:140]
-    for raw in summary_text.splitlines():
+    for raw in source_text.splitlines():
         line = raw.strip()
-        if line and not line.startswith("#") and not line.startswith("---"):
+        if (
+            line
+            and not line.startswith("#")
+            and not line.startswith("---")
+            and not line.startswith("<!--")
+            and not line.startswith(">")
+        ):
             return line.lstrip("-* ").strip()[:140]
     return ""
 
@@ -140,6 +428,17 @@ class SessionStore:
         if not self.index_path.exists():
             atomic_write_json(self.index_path, {"version": 1, "sessions": {}})
 
+    @contextmanager
+    def lock(self) -> Iterator[None]:
+        self.ensure_initialized()
+        lock_path = self.root / ".xsession.lock"
+        with lock_path.open("a+", encoding="utf-8") as fh:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+
     def load_index(self) -> dict[str, Any]:
         self.ensure_initialized()
         try:
@@ -172,7 +471,7 @@ class SessionStore:
             raise XSessionError(f"Session metadata not found for id: {session_id}")
         return json.loads(path.read_text(encoding="utf-8"))
 
-    def _sync_index_entry(self, meta: dict[str, Any], summary_text: str = "") -> None:
+    def _sync_index_entry(self, meta: dict[str, Any], summary_text: str | None = None) -> None:
         index_data = self.load_index()
         sid = meta["id"]
         index_data["sessions"][sid] = {
@@ -184,7 +483,7 @@ class SessionStore:
             "updated_at": meta.get("updated_at", ""),
             "turn_count": meta.get("turn_count", 0),
             "summary_line": _extract_summary_line(summary_text)
-            if summary_text
+            if summary_text is not None
             else index_data["sessions"].get(sid, {}).get("summary_line", ""),
         }
         self.save_index(index_data)
@@ -287,6 +586,7 @@ class SessionStore:
             "created_at": now,
             "updated_at": now,
             "summary_hash": base_hash,
+            "summary_saved_at_line": 0,
             "turn_count": 0,
             "redaction_count": 0,
         }
@@ -307,18 +607,94 @@ class SessionStore:
             "meta": meta,
         }
 
-    def mount_session(self, query: str, cwd: str | None = None) -> dict[str, Any]:
+    def _unsaved_turns_for_mount(
+        self,
+        sid: str,
+        meta: dict[str, Any],
+        summary_path: Path,
+        summary_text: str,
+        *,
+        exclude_client: str | None = None,
+        max_chars: int = DEFAULT_MAX_PULL_CHARS,
+    ) -> dict[str, Any]:
+        records = _read_transcript_lines(self._transcript_path(sid))
+        total_lines = len(records)
+
+        raw_saved_line = meta.get("summary_saved_at_line")
+        if type(raw_saved_line) is int:
+            saved_at_line = min(max(0, raw_saved_line), total_lines)
+        elif not summary_text.strip() or _INITIAL_SUMMARY_MARKER in summary_text:
+            saved_at_line = 0
+        else:
+            # Legacy session without summary_saved_at_line: include turns recorded
+            # strictly after summary.md's last modification time.
+            saved_at_line = total_lines
+            try:
+                mtime_dt = datetime.fromtimestamp(summary_path.stat().st_mtime, tz=timezone.utc)
+            except OSError:
+                mtime_dt = None
+            if mtime_dt is not None:
+                for idx, rec in enumerate(records):
+                    rec_dt = _parse_iso_ts(str(rec.get("ts") or ""))
+                    if rec_dt is not None and rec_dt > mtime_dt:
+                        saved_at_line = idx
+                        break
+
+        candidate_records = records[saved_at_line:]
+        formatted = _format_turns_window(
+            candidate_records,
+            exclude_client=exclude_client,
+            max_chars=max_chars,
+            header="",
+            omitted_notice="(... older unsaved turns omitted; run 'xsession tail' for full history)",
+        )
+        return {
+            "since_line": saved_at_line,
+            "total_lines": total_lines,
+            "behind_lines": max(0, total_lines - saved_at_line),
+            "count": formatted["count"],
+            "shown": formatted["shown"],
+            "truncated": formatted["truncated"],
+            "text": formatted["text"],
+        }
+
+    def mount_session(
+        self,
+        query: str,
+        cwd: str | None = None,
+        *,
+        cli: str | None = None,
+        native_id: str | None = None,
+        max_unsaved_chars: int = DEFAULT_MAX_PULL_CHARS,
+    ) -> dict[str, Any]:
         sid = self.resolve_id(query)
         meta = self._read_meta(sid)
         summary_path = self._summary_path(sid)
         summary_text = summary_path.read_text(encoding="utf-8") if summary_path.exists() else ""
-        base_hash = sha256_text(summary_text)
+        slots = parse_summary_slots(summary_text)
+
+        clean_cli = (cli or "").strip()
+        clean_nid = (native_id or "").strip()
+        client_key = f"{clean_cli}:{clean_nid}" if (clean_cli and clean_cli != "unknown" and clean_nid) else None
+
+        if client_key and client_key in slots:
+            base_hash = sha256_text(slots[client_key]["body"])
+        else:
+            base_hash = sha256_text(summary_text)
 
         check_cwd = cwd or meta.get("cwd") or os.getcwd()
         git_drift = compute_git_drift(
             check_cwd,
             saved_branch=meta.get("git_branch"),
             saved_head=meta.get("git_head"),
+        )
+        unsaved_turns = self._unsaved_turns_for_mount(
+            sid,
+            meta,
+            summary_path,
+            summary_text,
+            exclude_client=client_key,
+            max_chars=max_unsaved_chars,
         )
 
         return {
@@ -328,8 +704,50 @@ class SessionStore:
             "base_hash": base_hash,
             "meta": meta,
             "summary": summary_text,
+            "summary_slots": summary_slot_metadata(slots),
             "git_drift": git_drift,
+            "unsaved_turns": unsaved_turns,
         }
+
+    def _remove_summary_slot_unlocked(self, session_id: str, client_key: str) -> dict[str, Any]:
+        """Remove a client's summary slot from summary.md; caller must hold self.lock()."""
+        meta_path = self._meta_path(session_id)
+        summary_path = self._summary_path(session_id)
+        if not meta_path.exists() or not summary_path.exists():
+            return {"removed": False, "remaining_slots": 0, "summary_saved_at_line": 0}
+
+        summary_text = summary_path.read_text(encoding="utf-8")
+        slots = parse_summary_slots(summary_text)
+        if client_key not in slots:
+            return {
+                "removed": False,
+                "remaining_slots": len(slots),
+                "summary_saved_at_line": max((int(s.get("saved_at_line", 0)) for s in slots.values()), default=0),
+            }
+
+        del slots[client_key]
+        new_summary = render_summary_slots(slots)
+        atomic_write_text(summary_path, new_summary)
+        new_hash = sha256_text(new_summary)
+        new_saved_at_line = max((int(s.get("saved_at_line", 0)) for s in slots.values()), default=0)
+
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        meta["summary_hash"] = new_hash
+        meta["summary_saved_at_line"] = new_saved_at_line
+        meta["updated_at"] = utc_now_iso()
+        atomic_write_json(meta_path, meta)
+        self._sync_index_entry(meta, new_summary)
+
+        return {
+            "removed": True,
+            "remaining_slots": len(slots),
+            "summary_saved_at_line": new_saved_at_line,
+        }
+
+    def remove_summary_slot(self, session_id: str, client_key: str) -> dict[str, Any]:
+        """Remove a client's summary slot from summary.md under the store lock."""
+        with self.lock():
+            return self._remove_summary_slot_unlocked(session_id, client_key)
 
     def _existing_turn_ids(self, transcript_path: Path) -> set[str]:
         ids: set[str] = set()
@@ -361,118 +779,228 @@ class SessionStore:
         force: bool = False,
         summary_only: bool = False,
     ) -> dict[str, Any]:
-        sid = self.resolve_id(query)
-        meta = self._read_meta(sid)
-        summary_path = self._summary_path(sid)
-        current_summary = summary_path.read_text(encoding="utf-8") if summary_path.exists() else ""
-        current_hash = sha256_text(current_summary)
+        with self.lock():
+            sid = self.resolve_id(query)
+            meta = self._read_meta(sid)
+            summary_path = self._summary_path(sid)
+            current_summary = summary_path.read_text(encoding="utf-8") if summary_path.exists() else ""
+            current_file_hash = sha256_text(current_summary)
+            existing_slots = parse_summary_slots(current_summary)
 
-        if base_hash and not force and base_hash != current_hash:
-            raise XSessionError(
-                f"Conflict detected for session '{meta['name']}' ({sid}): "
-                f"summary.md changed on disk (expected {base_hash}, found {current_hash}). "
-                "Re-mount to inspect changes or pass --force to overwrite.",
-                exit_code=2,
-                details={
-                    "id": sid,
-                    "expected_hash": base_hash,
-                    "current_hash": current_hash,
-                },
+            resolved_cwd = str(Path(cwd or os.getcwd()).expanduser().resolve())
+            clean_cli = (cli or "").strip()
+            effective_native_id = (native_id or "").strip() or None
+            detected_log: str | None = None
+            raw_turns: list[dict[str, Any]] = []
+            transcript_note = "summary-only"
+
+            if not summary_only:
+                adapters = discover_adapters(self.adapters_dir)
+                adapter = adapters.get(cli)
+                if adapter is None:
+                    raise XSessionError(
+                        f"No adapter found for CLI '{cli}' in {self.adapters_dir}. "
+                        "Pass --summary-only to save without transcript capture, or onboard this CLI via BOOTSTRAP.md.",
+                        exit_code=3,
+                        details={"available_adapters": sorted(adapters.keys())},
+                    )
+
+                if log_path:
+                    resolved_log = Path(log_path).expanduser().resolve()
+                    if not resolved_log.exists():
+                        raise XSessionError(f"Specified --log-path does not exist: {resolved_log}", exit_code=3)
+                    resolved_native_id = effective_native_id
+                else:
+                    resolved_log, resolved_native_id, err = adapter.detect_log(
+                        cwd=resolved_cwd,
+                        native_session_id=effective_native_id,
+                    )
+                    if err:
+                        raise XSessionError(
+                            f"Could not uniquely locate native log for '{cli}': {err}. "
+                            "Pass --native-id, --log-path, or --summary-only.",
+                            exit_code=3,
+                        )
+                    if resolved_log is None:
+                        raise XSessionError(
+                            f"No native log found for '{cli}'. Pass --log-path or --summary-only.",
+                            exit_code=3,
+                        )
+
+                detected_log = str(resolved_log)
+                raw_turns = adapter.parse_turns(resolved_log, native_id=resolved_native_id)
+                if not resolved_native_id and clean_cli and clean_cli != "unknown":
+                    resolved_native_id = _infer_native_id_from_turns(clean_cli, raw_turns)
+                if resolved_native_id:
+                    effective_native_id = resolved_native_id
+                transcript_note = f"captured from {resolved_log.name}"
+
+            client_key = (
+                f"{clean_cli}:{effective_native_id}"
+                if (clean_cli and clean_cli != "unknown" and effective_native_id)
+                else None
             )
 
-        resolved_cwd = str(Path(cwd or os.getcwd()).expanduser().resolve())
-        added_turns = 0
-        redaction_count = 0
-        transcript_note = "summary-only"
-        detected_log: str | None = None
-
-        if not summary_only:
-            adapters = discover_adapters(self.adapters_dir)
-            adapter = adapters.get(cli)
-            if adapter is None:
-                raise XSessionError(
-                    f"No adapter found for CLI '{cli}' in {self.adapters_dir}. "
-                    "Pass --summary-only to save without transcript capture, or onboard this CLI via BOOTSTRAP.md.",
-                    exit_code=3,
-                    details={"available_adapters": sorted(adapters.keys())},
-                )
-
-            if log_path:
-                resolved_log = Path(log_path).expanduser().resolve()
-                if not resolved_log.exists():
-                    raise XSessionError(f"Specified --log-path does not exist: {resolved_log}", exit_code=3)
-                resolved_native_id = native_id
-            else:
-                resolved_log, resolved_native_id, err = adapter.detect_log(
-                    cwd=resolved_cwd,
-                    native_session_id=native_id,
-                )
-                if err:
+            # Optimistic concurrency check: per-slot when client_key is known so
+            # peers saving to their own slots never conflict with each other.
+            if base_hash and not force:
+                if client_key is not None:
+                    existing_slot = existing_slots.get(client_key)
+                    if existing_slot is not None:
+                        slot_hash = sha256_text(existing_slot["body"])
+                        if base_hash not in {slot_hash, current_file_hash}:
+                            raise XSessionError(
+                                f"Conflict detected for session '{meta['name']}' ({sid}) slot '{client_key}': "
+                                f"slot changed on disk (expected {base_hash}, found {slot_hash}). "
+                                "Re-mount to inspect changes or pass --force to overwrite.",
+                                exit_code=2,
+                                details={
+                                    "id": sid,
+                                    "slot": client_key,
+                                    "expected_hash": base_hash,
+                                    "current_hash": slot_hash,
+                                },
+                            )
+                    elif not existing_slots and base_hash != current_file_hash:
+                        raise XSessionError(
+                            f"Conflict detected for session '{meta['name']}' ({sid}): "
+                            f"summary.md changed on disk (expected {base_hash}, found {current_file_hash}). "
+                            "Re-mount to inspect changes or pass --force to overwrite.",
+                            exit_code=2,
+                            details={
+                                "id": sid,
+                                "expected_hash": base_hash,
+                                "current_hash": current_file_hash,
+                            },
+                        )
+                elif base_hash != current_file_hash:
                     raise XSessionError(
-                        f"Could not uniquely locate native log for '{cli}': {err}. "
-                        "Pass --native-id, --log-path, or --summary-only.",
-                        exit_code=3,
-                    )
-                if resolved_log is None:
-                    raise XSessionError(
-                        f"No native log found for '{cli}'. Pass --log-path or --summary-only.",
-                        exit_code=3,
+                        f"Conflict detected for session '{meta['name']}' ({sid}): "
+                        f"summary.md changed on disk (expected {base_hash}, found {current_file_hash}). "
+                        "Re-mount to inspect changes or pass --force to overwrite.",
+                        exit_code=2,
+                        details={
+                            "id": sid,
+                            "expected_hash": base_hash,
+                            "current_hash": current_file_hash,
+                        },
                     )
 
-            detected_log = str(resolved_log)
-            raw_turns = adapter.parse_turns(resolved_log, native_id=resolved_native_id)
+            added_turns = 0
+            redaction_count = 0
             transcript_path = self._transcript_path(sid)
-            existing_ids = self._existing_turn_ids(transcript_path)
+            if not summary_only:
+                existing_ids = self._existing_turn_ids(transcript_path)
+                new_lines: list[str] = []
+                for turn in raw_turns:
+                    tid = str(turn.get("turn_id", ""))
+                    if not tid or tid in existing_ids:
+                        continue
+                    redacted_turn, cnt = _redact_obj(turn)
+                    redaction_count += cnt
+                    if client_key and not redacted_turn.get("client"):
+                        redacted_turn["client"] = client_key
+                    new_lines.append(json.dumps(redacted_turn, ensure_ascii=False))
+                    existing_ids.add(tid)
 
-            new_lines: list[str] = []
-            for turn in raw_turns:
-                tid = str(turn.get("turn_id", ""))
-                if not tid or tid in existing_ids:
-                    continue
-                redacted_turn, cnt = _redact_obj(turn)
-                redaction_count += cnt
-                new_lines.append(json.dumps(redacted_turn, ensure_ascii=False))
-                existing_ids.add(tid)
+                if new_lines:
+                    with transcript_path.open("a", encoding="utf-8") as fh:
+                        fh.write("\n".join(new_lines) + "\n")
+                    added_turns = len(new_lines)
 
-            if new_lines:
-                with transcript_path.open("a", encoding="utf-8") as fh:
-                    fh.write("\n".join(new_lines) + "\n")
-                added_turns = len(new_lines)
-            transcript_note = f"captured from {resolved_log.name}"
+            total_lines = len(_read_transcript_lines(transcript_path))
 
-        redacted_summary, sum_redactions = redact_text(summary_text)
-        redaction_count += sum_redactions
-        atomic_write_text(summary_path, redacted_summary.rstrip() + "\n")
-        new_hash = sha256_text(redacted_summary.rstrip() + "\n")
+            redacted_summary, sum_redactions = redact_text(summary_text)
+            redaction_count += sum_redactions
+            clean_body = _sanitize_slot_body(redacted_summary)
 
-        git_state = get_git_state(resolved_cwd)
-        was_archived = meta.get("status") == "archived"
-        meta["status"] = "active"
-        meta["cwd"] = resolved_cwd
-        meta["git_branch"] = git_state.get("branch", meta.get("git_branch", ""))
-        meta["git_head"] = git_state.get("head", meta.get("git_head", ""))
-        meta["last_cli"] = cli
-        meta["updated_at"] = utc_now_iso()
-        meta["summary_hash"] = new_hash
-        meta["turn_count"] = len(self._existing_turn_ids(self._transcript_path(sid)))
-        meta["redaction_count"] = int(meta.get("redaction_count", 0)) + redaction_count
+            git_state = get_git_state(resolved_cwd)
+            now = utc_now_iso()
+            git_branch = git_state.get("branch", meta.get("git_branch", ""))
+            git_head = git_state.get("head", meta.get("git_head", ""))
 
-        atomic_write_json(self._meta_path(sid), meta)
-        self._sync_index_entry(meta, redacted_summary)
+            slot_key: str | None = None
+            if client_key is not None:
+                slot_key = client_key
+                new_slot = {
+                    "client": slot_key,
+                    "cli": clean_cli,
+                    "native_id": effective_native_id or "",
+                    "updated_at": now,
+                    "saved_at_line": total_lines,
+                    "cwd": resolved_cwd,
+                    "git_branch": git_branch,
+                    "git_head": git_head,
+                    "body": clean_body,
+                }
+                existing_slots = {
+                    slot_key: new_slot,
+                    **{k: v for k, v in existing_slots.items() if k != slot_key},
+                }
+                final_summary = render_summary_slots(existing_slots)
+                atomic_write_text(summary_path, final_summary)
+                returned_hash = sha256_text(clean_body)
+                file_hash = sha256_text(final_summary)
+                saved_at_line = max(int(s.get("saved_at_line", 0)) for s in existing_slots.values())
+            elif existing_slots:
+                slot_key = f"{clean_cli or 'unknown'}:manual"
+                new_slot = {
+                    "client": slot_key,
+                    "cli": clean_cli or "unknown",
+                    "native_id": "",
+                    "updated_at": now,
+                    "saved_at_line": total_lines,
+                    "cwd": resolved_cwd,
+                    "git_branch": git_branch,
+                    "git_head": git_head,
+                    "body": clean_body,
+                }
+                existing_slots = {
+                    slot_key: new_slot,
+                    **{k: v for k, v in existing_slots.items() if k != slot_key},
+                }
+                final_summary = render_summary_slots(existing_slots)
+                atomic_write_text(summary_path, final_summary)
+                returned_hash = sha256_text(clean_body)
+                file_hash = sha256_text(final_summary)
+                saved_at_line = max(int(s.get("saved_at_line", 0)) for s in existing_slots.values())
+            else:
+                final_summary = redacted_summary.rstrip() + "\n"
+                atomic_write_text(summary_path, final_summary)
+                returned_hash = sha256_text(final_summary)
+                file_hash = returned_hash
+                saved_at_line = total_lines
 
-        return {
-            "id": sid,
-            "name": meta["name"],
-            "status": meta["status"],
-            "reactivated": was_archived,
-            "base_hash": new_hash,
-            "added_turns": added_turns,
-            "total_turns": meta["turn_count"],
-            "redactions": redaction_count,
-            "transcript_source": detected_log,
-            "transcript_note": transcript_note,
-            "meta": meta,
-        }
+            was_archived = meta.get("status") == "archived"
+            meta["status"] = "active"
+            meta["cwd"] = resolved_cwd
+            meta["git_branch"] = git_branch
+            meta["git_head"] = git_head
+            meta["last_cli"] = cli
+            meta["updated_at"] = now
+            meta["summary_hash"] = file_hash
+            meta["summary_saved_at_line"] = saved_at_line
+            meta["turn_count"] = total_lines
+            meta["redaction_count"] = int(meta.get("redaction_count", 0)) + redaction_count
+
+            atomic_write_json(self._meta_path(sid), meta)
+            self._sync_index_entry(meta, final_summary)
+
+            return {
+                "id": sid,
+                "name": meta["name"],
+                "status": meta["status"],
+                "reactivated": was_archived,
+                "base_hash": returned_hash,
+                "slot": slot_key,
+                "summary_saved_at_line": saved_at_line,
+                "added_turns": added_turns,
+                "total_turns": meta["turn_count"],
+                "redactions": redaction_count,
+                "transcript_source": detected_log,
+                "transcript_note": transcript_note,
+                "meta": meta,
+            }
 
     def list_sessions(self, mode: str = "active") -> list[dict[str, Any]]:
         index_data = self.load_index()

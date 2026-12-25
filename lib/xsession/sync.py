@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import fcntl
 import json
 import time
 from contextlib import contextmanager
@@ -11,15 +10,18 @@ from typing import Any, Iterator
 
 from .adapter_base import discover_adapters
 from .store import (
+    DEFAULT_MAX_PULL_CHARS,
     SessionStore,
     XSessionError,
+    _format_pull_turn,
+    _format_turns_window,
+    _is_same_client,
+    _read_transcript_lines,
     _redact_obj,
     atomic_write_json,
     atomic_write_text,
     utc_now_iso,
 )
-
-DEFAULT_MAX_PULL_CHARS = 6000
 
 
 def make_client_key(cli: str, native_id: str) -> str:
@@ -32,14 +34,8 @@ def make_client_key(cli: str, native_id: str) -> str:
 
 @contextmanager
 def _store_lock(store: SessionStore) -> Iterator[None]:
-    store.ensure_initialized()
-    lock_path = store.root / ".xsession.lock"
-    with lock_path.open("a+", encoding="utf-8") as fh:
-        fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
-        try:
-            yield
-        finally:
-            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+    with store.lock():
+        yield
 
 
 def _refs_path(store: SessionStore) -> Path:
@@ -62,31 +58,6 @@ def _load_refs(store: SessionStore) -> dict[str, Any]:
 def _save_refs(store: SessionStore, refs: dict[str, Any]) -> None:
     refs["updated_at"] = utc_now_iso()
     atomic_write_json(_refs_path(store), refs)
-
-
-def _read_transcript_lines(transcript_path: Path) -> list[dict[str, Any]]:
-    if not transcript_path.exists():
-        return []
-    records: list[dict[str, Any]] = []
-    with transcript_path.open("r", encoding="utf-8") as fh:
-        for raw in fh:
-            line = raw.strip()
-            if not line:
-                continue
-            try:
-                rec = json.loads(line)
-                if isinstance(rec, dict):
-                    records.append(rec)
-            except json.JSONDecodeError:
-                continue
-    return records
-
-
-def _is_same_client(rec: dict[str, Any], client_key: str) -> bool:
-    if rec.get("client") == client_key:
-        return True
-    tid = str(rec.get("turn_id", ""))
-    return tid.startswith(f"{client_key}:")
 
 
 def bind_client(
@@ -118,17 +89,26 @@ def unmount_client(
     cli: str,
     native_id: str,
 ) -> dict[str, Any]:
-    """Remove a client's active mount from refs.json."""
+    """Remove a client's active mount from refs.json and its summary slot from summary.md."""
     client_key = make_client_key(cli, native_id)
     with _store_lock(store):
         refs = _load_refs(store)
         removed = refs["clients"].pop(client_key, None)
         if removed is not None:
             _save_refs(store, refs)
+        sid = removed.get("session_id") if isinstance(removed, dict) else None
+        slot_removed = False
+        remaining_slots: int | None = None
+        if isinstance(sid, str) and sid:
+            slot_res = store._remove_summary_slot_unlocked(sid, client_key)
+            slot_removed = bool(slot_res.get("removed", False))
+            remaining_slots = int(slot_res.get("remaining_slots", 0))
         return {
             "client": client_key,
             "unmounted": removed is not None,
-            "session_id": removed.get("session_id") if isinstance(removed, dict) else None,
+            "session_id": sid,
+            "summary_slot_removed": slot_removed,
+            "remaining_summary_slots": remaining_slots,
         }
 
 
@@ -279,6 +259,7 @@ def _push_client_unlocked(
     to_append = [t for t in normalized_turns if str(t.get("turn_id", "")) not in existing_ids]
 
     changed = rewound_count > 0 or len(to_append) > 0
+    notice_idx: int | None = None
     if rewound_count > 0:
         rewind_notice = {
             "turn_id": f"xsession:rewind:{client_key}:{time.time_ns() // 1_000_000}",
@@ -327,6 +308,12 @@ def _push_client_unlocked(
         meta["last_cli"] = cli
         meta["updated_at"] = utc_now_iso()
         meta["redaction_count"] = int(meta.get("redaction_count", 0)) + redaction_count
+        if (
+            notice_idx is not None
+            and type(meta.get("summary_saved_at_line")) is int
+            and meta["summary_saved_at_line"] > notice_idx
+        ):
+            meta["summary_saved_at_line"] = notice_idx
         atomic_write_json(meta_path, meta)
         store._sync_index_entry(meta)
 
@@ -412,34 +399,6 @@ def push_client(
         )
 
 
-def _format_pull_turn(rec: dict[str, Any]) -> str | None:
-    role = str(rec.get("role", ""))
-    cli = str(rec.get("cli", "unknown"))
-    content = str(rec.get("content", "") or "").strip()
-    meta = rec.get("meta") or {}
-
-    if role == "system":
-        if meta.get("event") == "rewind" and content:
-            return f"SYSTEM: {content}"
-        return None
-    if role == "tool":
-        return None
-    if role == "user":
-        if not content:
-            return None
-        return f"USER ({cli}): {content}"
-    if role == "assistant":
-        tool_calls = meta.get("tool_calls") or []
-        tool_names = [str(tc.get("name", "?")) for tc in tool_calls if isinstance(tc, dict)]
-        tool_suffix = f" [tools: {', '.join(tool_names)}]" if tool_names else ""
-        if not content and not tool_suffix:
-            return None
-        if not content:
-            return f"ASSISTANT ({cli}):{tool_suffix}"
-        return f"ASSISTANT ({cli}): {content}{tool_suffix}"
-    return None
-
-
 def pull_client(
     store: SessionStore,
     cli: str,
@@ -469,34 +428,20 @@ def pull_client(
         total_lines = len(records)
         head_line = min(int(entry.get("head_line", 0)), total_lines)
 
-        formatted_blocks: list[str] = []
-        peer_tool_counts: dict[str, int] = {}
-        peer_has_reply: set[str] = set()
-        for rec in records[head_line:]:
-            if _is_same_client(rec, client_key):
-                continue
-            r_cli = str(rec.get("cli", "unknown"))
-            r_role = str(rec.get("role", ""))
-            if r_role == "tool":
-                peer_tool_counts[r_cli] = peer_tool_counts.get(r_cli, 0) + 1
-            elif r_role == "assistant" and str(rec.get("content", "") or "").strip():
-                peer_has_reply.add(r_cli)
-            block = _format_pull_turn(rec)
-            if block:
-                formatted_blocks.append(block)
-
-        for peer_cli, tool_cnt in peer_tool_counts.items():
-            if peer_cli not in peer_has_reply:
-                formatted_blocks.append(
-                    f"SYSTEM: [xsession] {peer_cli} recorded {tool_cnt} tool step(s) without a final reply yet "
-                    "(in progress or interrupted); run 'xsession tail' to inspect."
-                )
+        header = f"[xsession pull | {meta.get('name', sid)} ({sid[:12]})]"
+        formatted = _format_turns_window(
+            records[head_line:],
+            exclude_client=client_key,
+            max_chars=max_chars,
+            header=header,
+            omitted_notice="(... older synced turns omitted; run 'xsession tail' for full history)",
+        )
 
         entry["head_line"] = total_lines
         entry["updated_at"] = utc_now_iso()
         _save_refs(store, refs)
 
-        if not formatted_blocks:
+        if formatted["count"] == 0:
             return {
                 "client": client_key,
                 "mounted": True,
@@ -507,39 +452,14 @@ def pull_client(
                 "text": "",
             }
 
-        header = f"[xsession pull | {meta.get('name', sid)} ({sid[:12]})]"
-        selected: list[str] = []
-        used_chars = len(header) + 1
-        truncated = False
-        for block in reversed(formatted_blocks):
-            block_len = len(block) + 2
-            if selected and used_chars + block_len > max_chars:
-                truncated = True
-                break
-            if not selected and used_chars + block_len > max_chars:
-                # Keep at least the newest block, trimmed to max_chars
-                budget = max(200, max_chars - used_chars - 40)
-                selected.append(block[:budget] + "... [truncated]")
-                truncated = len(formatted_blocks) > 1
-                break
-            selected.append(block)
-            used_chars += block_len
-        selected.reverse()
-
-        lines = [header]
-        if truncated:
-            lines.append("(... older synced turns omitted; run 'xsession tail' for full history)")
-        lines.extend(selected)
-        text = "\n\n".join(lines)
-
         return {
             "client": client_key,
             "mounted": True,
             "session_id": sid,
             "name": meta.get("name", ""),
-            "count": len(formatted_blocks),
-            "shown": len(selected),
-            "truncated": truncated,
+            "count": formatted["count"],
+            "shown": formatted["shown"],
+            "truncated": formatted["truncated"],
             "head_line": total_lines,
-            "text": text,
+            "text": formatted["text"],
         }

@@ -93,19 +93,41 @@ def _fmt_mount(data: dict[str, Any]) -> str:
             lines.append("Git: clean and matches saved HEAD.")
     lines.append("")
     lines.append("=== summary.md ===")
-    lines.append(data["summary"].rstrip())
+    summary_body = data["summary"].rstrip()
+    lines.append(summary_body if summary_body else "(no active summary slots)")
+    unsaved = data.get("unsaved_turns") or {}
+    if unsaved.get("text"):
+        lines.append("")
+        lines.append(
+            f"=== Recent Unsaved Turns (since last save, lines {unsaved.get('since_line', 0) + 1}-{unsaved.get('total_lines', 0)}) ==="
+        )
+        lines.append(unsaved["text"])
     return "\n".join(lines)
 
 
 def _fmt_save(data: dict[str, Any]) -> str:
+    slot_part = f" | Slot: {data['slot']}" if data.get("slot") else ""
     parts = [
         f"Saved session: {data['name']} ({data['id']})",
-        f"Base Hash: {data['base_hash']} | Added turns: +{data['added_turns']} (total {data['total_turns']})",
+        f"Base Hash: {data['base_hash']}{slot_part} | Added turns: +{data['added_turns']} (total {data['total_turns']})",
         f"Transcript: {data['transcript_note']} | Secrets redacted: {data['redactions']}",
     ]
     if data.get("reactivated"):
         parts.append("Status automatically reactivated: archived -> active")
     return "\n".join(parts)
+
+
+def _fmt_unmount(data: dict[str, Any]) -> str:
+    if not data["unmounted"]:
+        return f"Not mounted: {data['client']}"
+    detail = f"was {data['session_id']}"
+    if data.get("summary_slot_removed"):
+        rem = data.get("remaining_summary_slots", 0)
+        if rem == 0:
+            detail += "; removed last summary slot (transcript.jsonl preserved)"
+        else:
+            detail += f"; removed summary slot ({rem} remaining)"
+    return f"Unmounted {data['client']} ({detail})"
 
 
 def _fmt_turns(turns: list[dict[str, Any]]) -> str:
@@ -275,13 +297,19 @@ def main(argv: list[str] | None = None) -> int:
             return 0
 
         if cmd in {"mount", "load"}:
-            res = store.mount_session(query=args.target, cwd=args.cwd)
+            sid = store.resolve_id(args.target)
             inferred_id = _infer_native_id(args.cli, args.native_id)
             exclude_key = f"{args.cli}:{inferred_id}" if (args.cli and args.cli != "unknown" and inferred_id) else None
             try:
-                sync_session_peers(store, res["id"], exclude_client=exclude_key)
+                sync_session_peers(store, sid, exclude_client=exclude_key)
             except Exception:
                 pass
+            res = store.mount_session(
+                query=sid,
+                cwd=args.cwd,
+                cli=args.cli,
+                native_id=inferred_id,
+            )
             if args.cli and args.cli != "unknown" and inferred_id:
                 res["ref"] = bind_client(store, res["id"], args.cli, inferred_id)
             _emit(res, args.json, _fmt_mount)
@@ -292,11 +320,7 @@ def main(argv: list[str] | None = None) -> int:
             if not inferred_id:
                 raise XSessionError("Missing --native-id for unmount.")
             res = unmount_client(store, args.cli, inferred_id)
-            _emit(
-                res,
-                args.json,
-                lambda d: f"Unmounted {d['client']}" + (f" (was {d['session_id']})" if d["unmounted"] else " (not mounted)"),
-            )
+            _emit(res, args.json, _fmt_unmount)
             return 0
 
         if cmd == "push":
@@ -408,12 +432,13 @@ def main(argv: list[str] | None = None) -> int:
                 if not spath.exists():
                     raise XSessionError(f"Summary file not found: {spath}")
                 summary_text = spath.read_text(encoding="utf-8")
+            inferred_id = _infer_native_id(args.cli, args.native_id)
             res = store.save_session(
                 query=args.target,
                 summary_text=summary_text,
                 cli=args.cli,
                 cwd=args.cwd,
-                native_id=args.native_id,
+                native_id=inferred_id,
                 log_path=args.log_path,
                 base_hash=args.base_hash,
                 force=args.force,

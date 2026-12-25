@@ -60,15 +60,15 @@ Run (include `--cli` and `--native-id` whenever known so live hook `push`/`pull`
 ~/.xsession/bin/xsession mount "<name-or-id>" --cli <cli_name> --native-id "<native_id>" --cwd "$(pwd)" --json
 ```
 - Record `id` and `base_hash` as this conversation's mounted pointer.
-- Read the returned `summary` and `git_drift`.
+- Read the returned `summary` (which may contain per-client slots sorted newest-first; treat the latest timestamp as most authoritative), `git_drift`, and any `unsaved_turns` (recent peer turns recorded since the last `save`).
 - Reply concisely with: mounted name & short ID, status (note if `archived`), last update, current progress, and any git drift since the last save.
-- Do **not** load `transcript.jsonl` into context on mount; use `search` or `tail` only when specific historical details are needed.
+- Do **not** load full `transcript.jsonl` into context on mount; rely on `summary` plus any returned `unsaved_turns`, and use `search` or `tail` only when specific historical details are needed.
 
 ### 4. Save a session (`xsession save [name]`)
 - If no session is mounted yet:
   - If `<name>` was provided, first run `xsession new "<name>" --cli <cli_name> --cwd "$(pwd)" --json` and bind the returned `id` and `base_hash`.
   - Otherwise, ask the user for a session name.
-- Draft the updated `summary.md` in **English** using the template below (keep it concise, strictly <= 200 lines) and write it to a temporary file (e.g. `/tmp/xsession-summary-<short_id>.md`).
+- Draft this conversation's updated summary in **English** using the template below (keep it concise, strictly <= 200 lines; write only the plain summary body—`xsession` manages per-client slots and metadata inside `summary.md` automatically so peers do not overwrite each other) and write it to a temporary file (e.g. `/tmp/xsession-summary-<short_id>.md`).
 - Run:
 ```bash
 ~/.xsession/bin/xsession save "<mounted_id>" \
@@ -93,7 +93,7 @@ Run (include `--cli` and `--native-id` whenever known so live hook `push`/`pull`
 ### 6. Live Sync & Status (`xsession status`, `xsession unmount`, `xsession push`, `xsession pull`)
 ```bash
 ~/.xsession/bin/xsession status --cli <cli_name> --native-id "<native_id>"
-~/.xsession/bin/xsession unmount --cli <cli_name> --native-id "<native_id>"   # alias: detach
+~/.xsession/bin/xsession unmount --cli <cli_name> --native-id "<native_id>"   # alias: detach (also removes this client's summary slot; transcript.jsonl is preserved)
 ~/.xsession/bin/xsession push --cli <cli_name> --native-id "<native_id>"
 ~/.xsession/bin/xsession pull --cli <cli_name> --native-id "<native_id>"
 ```
