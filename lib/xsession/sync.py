@@ -18,6 +18,7 @@ from .store import (
     _is_same_client,
     _read_transcript_lines,
     _redact_obj,
+    _shift_line,
     atomic_write_json,
     atomic_write_text,
     parse_summary_slots,
@@ -280,14 +281,13 @@ def _push_client_unlocked(
             tpath,
             "\n".join(json.dumps(r, ensure_ascii=False) for r in final_records) + "\n",
         )
-        # Ensure peer clients see the rewind notice on their next pull
+        # Keep each peer's place, so its next pull has its unread turns and the rewind notice
         for peer_key, peer_entry in refs["clients"].items():
             if peer_key == client_key or not isinstance(peer_entry, dict):
                 continue
             if peer_entry.get("session_id") == sid:
-                peer_head = int(peer_entry.get("head_line", 0))
-                if peer_head > notice_idx:
-                    peer_entry["head_line"] = notice_idx
+                peer_head = _shift_line(int(peer_entry.get("head_line", 0)), removed)
+                peer_entry["head_line"] = min(peer_head, notice_idx)
         total_lines = len(final_records)
     elif to_append:
         with tpath.open("a", encoding="utf-8") as fh:

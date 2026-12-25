@@ -236,6 +236,11 @@ def _read_transcript_lines(transcript_path: Path) -> list[dict[str, Any]]:
     return records
 
 
+def _shift_line(line: int, removed: list[int]) -> int:
+    """Return where a transcript line number points after the given indexes were removed."""
+    return line - sum(idx < line for idx in removed)
+
+
 def _is_same_client(rec: dict[str, Any], client_key: str) -> bool:
     if rec.get("client") == client_key:
         return True
@@ -792,19 +797,15 @@ class SessionStore:
 
         Updates `meta` in place; the caller must write it and hold self.lock().
         """
-
-        def shift(line: int) -> int:
-            return line - sum(idx < line for idx in removed)
-
         for key in ("summary_saved_at_line", "legacy_saved_at_line"):
             if type(meta.get(key)) is int:
-                meta[key] = shift(meta[key])
+                meta[key] = _shift_line(meta[key], removed)
 
         summary_path = self._summary_path(session_id)
         slots = parse_summary_slots(summary_path.read_text(encoding="utf-8")) if summary_path.exists() else {}
         if slots:
             for slot in slots.values():
-                slot["saved_at_line"] = shift(slot["saved_at_line"])
+                slot["saved_at_line"] = _shift_line(slot["saved_at_line"], removed)
             new_summary = render_summary_slots(slots)
             atomic_write_text(summary_path, new_summary)
             meta["summary_hash"] = sha256_text(new_summary)

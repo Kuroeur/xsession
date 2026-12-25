@@ -761,6 +761,36 @@ class LiveSyncAndHookTests(unittest.TestCase):
         self.assertIn("codex-unsaved-1", text)
         self.assertIn("codex-unsaved-2", text)
 
+    def test_rewind_keeps_unread_turns_for_a_peer_that_is_behind(self) -> None:
+        sid = self.store.create_session("rewind-behind", cwd=str(self.cwd), cli="codex")["id"]
+        bind_client(self.store, sid, "antigravity", self.conv_id)
+
+        def steps(count: int) -> None:
+            self._write_agy_steps([
+                {
+                    "step_index": index,
+                    "source": "MODEL",
+                    "type": "PLANNER_RESPONSE",
+                    "created_at": f"2026-12-25T08:00:0{index}Z",
+                    "content": f"agy-{index}",
+                }
+                for index in range(count)
+            ])
+
+        steps(3)
+        push_client(self.store, "antigravity", self.conv_id)
+        bind_client(self.store, sid, "codex", "c")  # Codex has read three lines.
+        bind_client(self.store, sid, "claude-code", "k")
+        self._add_turns(sid, "claude-code:k", "unread-1", "unread-2", "unread-3")
+
+        steps(1)
+        self.assertEqual(push_client(self.store, "antigravity", self.conv_id)["rewound"], 2)
+        pulled = pull_client(self.store, "codex", "c")
+        self.assertEqual(pulled["count"], 4)
+        for expected in ("unread-1", "unread-2", "unread-3", "rewound 2 turn(s)"):
+            self.assertIn(expected, pulled["text"])
+        self.assertNotIn("agy-0", pulled["text"])
+
     def test_trimmed_pull_points_to_the_summary_that_covers_omitted_turns(self) -> None:
         sid = self.store.create_session("pointer", cwd=str(self.cwd), cli="codex")["id"]
         for client in ("codex:c", "antigravity:a", "claude-code:k"):
