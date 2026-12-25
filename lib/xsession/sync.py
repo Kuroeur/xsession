@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import time
 from contextlib import contextmanager
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterator
 
@@ -13,15 +14,18 @@ from .store import (
     DEFAULT_MAX_PULL_CHARS,
     SessionStore,
     XSessionError,
+    _INITIAL_SUMMARY_MARKER,
     _format_pull_turn,
     _format_turns_window,
     _is_same_client,
+    _parse_iso_ts,
     _read_transcript_lines,
     _redact_obj,
     _shift_line,
     atomic_write_json,
     atomic_write_text,
     parse_summary_slots,
+    sha256_text,
     utc_now_iso,
 )
 
@@ -74,11 +78,15 @@ def bind_client(
         tpath = store.session_dir(session_id) / "transcript.jsonl"
         total_lines = len(_read_transcript_lines(tpath))
         refs = _load_refs(store)
+        previous = refs["clients"].get(client_key)
+        remount = isinstance(previous, dict) and previous.get("session_id") == session_id
         entry = {
             "session_id": session_id,
             "cli": cli,
             "native_id": native_id,
             "head_line": total_lines,
+            # Compactions up to this time need no save request. See request_save_after_compaction.
+            "compaction_seen_at": previous.get("compaction_seen_at", "") if remount else utc_now_iso(),
             "updated_at": utc_now_iso(),
         }
         refs["clients"][client_key] = entry
@@ -393,6 +401,62 @@ def push_client(
             log_path=log_path,
             skip_if_unchanged=False,
             advance_self_head=True,
+        )
+
+
+def request_save_after_compaction(
+    store: SessionStore,
+    cli: str,
+    native_id: str,
+    log_path: str | None = None,
+) -> str:
+    """Return a request to save, or "" unless the client was compacted after its last save.
+
+    A turn-end hook passes the text to the agent. Each compaction is requested only once.
+    """
+    client_key = make_client_key(cli, native_id)
+    with _store_lock(store):
+        refs = _load_refs(store)
+        entry = refs["clients"].get(client_key)
+        adapter = discover_adapters(store.adapters_dir).get(cli)
+        if not isinstance(entry, dict) or adapter is None or adapter.last_compaction is None:
+            return ""
+        log = Path(log_path) if log_path else adapter.detect_log(cwd="", native_session_id=native_id)[0]
+        summary_path = store.session_dir(str(entry["session_id"])) / "summary.md"
+        if log is None or not log.exists() or not summary_path.exists():
+            return ""
+
+        compacted = adapter.last_compaction(log, native_id=native_id)
+        compacted_at = _parse_iso_ts(compacted)
+        if compacted_at is None:
+            return ""
+
+        summary = summary_path.read_text(encoding="utf-8")
+        slots = parse_summary_slots(summary)
+        slot = slots.get(client_key)
+        saved_at = None
+        base_hash = sha256_text(summary)
+        if slot:
+            saved_at = _parse_iso_ts(slot["updated_at"])
+            base_hash = sha256_text(slot["body"])
+            first_step = f"First read the '{client_key}' section of {summary_path}. Update it and keep what is still valid."
+        elif slots or not summary.strip() or _INITIAL_SUMMARY_MARKER in summary:
+            first_step = "This conversation has no saved summary yet."
+        else:
+            saved_at = datetime.fromtimestamp(summary_path.stat().st_mtime, tz=timezone.utc)
+            first_step = f"First read all of {summary_path}. Your save replaces it, so keep what is still valid."
+
+        seen_at = _parse_iso_ts(str(entry.get("compaction_seen_at") or ""))
+        if any(known is not None and compacted_at <= known for known in (saved_at, seen_at)):
+            return ""
+
+        entry["compaction_seen_at"] = compacted
+        _save_refs(store, refs)
+        return (
+            "[xsession] This conversation was compacted after its last save. Follow the xsession skill to run "
+            f"`xsession save` now for session {entry['session_id']} (--cli {cli} --native-id {native_id} "
+            f"--base-hash {base_hash}). {first_step} Then reply with one short line, and do not start or "
+            "continue any other work."
         )
 
 

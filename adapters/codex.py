@@ -313,6 +313,23 @@ def _parse_rollout(
         }
 
 
+def last_compaction(log_path: Path, native_id: str | None = None) -> str:
+    """Return the time of the newest compaction, or an empty string."""
+    latest = ""
+    for rollout in _thread_rollouts(_read_rollout(log_path.resolve())):
+        with rollout.path.open("rb") as stream:
+            for line in stream:
+                if b'"compacted"' not in line:
+                    continue
+                try:
+                    record = json.loads(line)
+                except (json.JSONDecodeError, UnicodeDecodeError):
+                    continue
+                if isinstance(record, dict) and record.get("type") == "compacted":
+                    latest = max(latest, str(record.get("timestamp") or ""))
+    return latest
+
+
 def _parse_exec_output(stdout: str) -> tuple[str, str, list[dict[str, Any]], str]:
     """Extract the reply, model when reported, tool calls, and JSONL error."""
     content = ""

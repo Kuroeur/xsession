@@ -19,7 +19,7 @@ def handle_payload(payload: dict) -> dict:
         return {}
 
     from xsession.store import SessionStore
-    from xsession.sync import pull_client, push_client
+    from xsession.sync import pull_client, push_client, request_save_after_compaction
 
     store = SessionStore()
     if event == "Stop":
@@ -32,7 +32,15 @@ def handle_payload(payload: dict) -> dict:
             cwd=payload.get("cwd") or None,
             log_path=payload.get("transcript_path") or None,
         )
-        return {}
+        if payload.get("stop_hook_active"):
+            return {}
+        request = request_save_after_compaction(
+            store,
+            cli="claude-code",
+            native_id=native_id,
+            log_path=payload.get("transcript_path") or None,
+        )
+        return {"decision": "block", "reason": request} if request else {}
 
     result = pull_client(store, cli="claude-code", native_id=native_id)
     text = result.get("text")

@@ -180,6 +180,22 @@ def parse_turns(log_path: Path, native_id: str | None = None) -> list[dict[str, 
 _CONV_ID_KEYS = ("conversation_id", "conversationId", "session_id", "sessionId")
 
 
+def last_compaction(log_path: Path, native_id: str | None = None) -> str:
+    """Return the time of the newest compaction, or an empty string."""
+    latest = ""
+    with log_path.open("r", encoding="utf-8", errors="replace") as fh:
+        for line in fh:
+            if '"CHECKPOINT"' not in line:
+                continue
+            try:
+                rec = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(rec, dict) and rec.get("type") == "CHECKPOINT":
+                latest = max(latest, str(rec.get("created_at") or ""))
+    return latest
+
+
 def _find_conv_id(obj: dict[str, Any]) -> str | None:
     for cid_key in _CONV_ID_KEYS:
         val = obj.get(cid_key)

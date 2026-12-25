@@ -17,6 +17,7 @@ class AdapterSpec:
     run_delegate: Callable[..., dict[str, Any]] | None = None
     list_models: Callable[[], dict[str, Any]] | None = None
     get_quota: Callable[[], dict[str, Any]] | None = None
+    last_compaction: Callable[..., str] | None = None
     description: str = ""
 
 
@@ -42,6 +43,7 @@ def discover_adapters(adapters_dir: Path) -> dict[str, AdapterSpec]:
         run_delegate = getattr(module, "run_delegate", None)
         list_models = getattr(module, "list_models", None)
         get_quota = getattr(module, "get_quota", None)
+        last_compaction = getattr(module, "last_compaction", None)
         if not isinstance(cli_name, str) or not callable(detect_log) or not callable(parse_turns):
             continue
 
@@ -53,6 +55,7 @@ def discover_adapters(adapters_dir: Path) -> dict[str, AdapterSpec]:
             run_delegate=run_delegate if callable(run_delegate) else None,
             list_models=list_models if callable(list_models) else None,
             get_quota=get_quota if callable(get_quota) else None,
+            last_compaction=last_compaction if callable(last_compaction) else None,
             description=str(getattr(module, "DESCRIPTION", "")),
         )
     return adapters

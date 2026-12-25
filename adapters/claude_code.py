@@ -47,9 +47,11 @@ def _projects_dir() -> Path:
     return (_config_dir() / "projects").resolve()
 
 
-def _records(log_path: Path) -> Iterator[dict[str, Any]]:
+def _records(log_path: Path, containing: bytes = b"") -> Iterator[dict[str, Any]]:
     with log_path.open("rb") as stream:
         for line in stream:
+            if containing not in line:
+                continue
             try:
                 record = json.loads(line)
             except (json.JSONDecodeError, UnicodeDecodeError):
@@ -322,6 +324,16 @@ def parse_turns(log_path: Path, native_id: str | None = None) -> list[dict[str, 
             "meta": meta,
         })
     return turns
+
+
+def last_compaction(log_path: Path, native_id: str | None = None) -> str:
+    """Return the time of the newest compaction, or an empty string."""
+    return max((
+        str(record.get("timestamp") or "")
+        for path in _session_files(log_path.resolve())
+        for record in _records(path, containing=b'"compact_boundary"')
+        if _is_compact_boundary(record) and not record.get("isSidechain")
+    ), default="")
 
 
 def _parse_print_output(stdout: str) -> tuple[str, str, list[dict[str, Any]], list[str], str]:

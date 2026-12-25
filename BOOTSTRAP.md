@@ -130,6 +130,7 @@ If your CLI supports lifecycle hooks (e.g., a turn-end hook and a pre-prompt / p
 2. **Create `~/.xsession/hooks/<cli_name>.py`** (executable, stdlib-only; reference `~/.xsession/hooks/antigravity.py`):
    - On turn-end: call `push_client(SessionStore(), cli="<cli_name>", native_id=..., cwd=..., log_path=...)`.
    - On pre-prompt: call `pull_client(SessionStore(), cli="<cli_name>", native_id=...)`; if `res["text"]` is non-empty, emit it using your CLI's native context-injection JSON schema, otherwise emit `{}`.
+   - Optional save after compaction: if your adapter implements `last_compaction` and your turn-end hook can ask the agent to continue, call `request_save_after_compaction(SessionStore(), cli="<cli_name>", native_id=..., log_path=...)` after the push. Pass any returned text to the agent as the reason to continue. Skip this when a hook has already extended the turn.
    - **Always fail open**: wrap `main()` in `try/except`, emit `{}` on unexpected errors, and exit `0` so a hook issue never blocks the user's conversation.
 3. **Register the hook** in your CLI's global hook config (merge cleanly; never overwrite existing user hooks).
 4. **Test**: add unit tests verifying your hook's `stdin`/`stdout` JSON contract for unmounted sessions, `pull` injection, and `push` calls.
@@ -207,6 +208,16 @@ Return a dict with:
 - `error` (`str`, optional): diagnostic message if unavailable
 
 Prefer reading local session/telemetry files when available (zero network latency); mark `reset_passed: True` if a local snapshot's `reset_at` timestamp has already passed so stale readings never trigger false low-quota stops.
+
+### Optional Compaction Time (`last_compaction`)
+
+To let the turn-end hook request an `xsession save` after the CLI compacts a conversation, optionally implement:
+
+```python
+def last_compaction(log_path: Path, native_id: str | None = None) -> str: ...
+```
+
+Return the ISO-8601 UTC time of the newest compaction recorded in the native log, or `""` if there is none. Use the time of the compaction itself, because a CLI can write its summary earlier. The hook runs after every turn, so filter raw lines before parsing them as JSON.
 
 ---
 

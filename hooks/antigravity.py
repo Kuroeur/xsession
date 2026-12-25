@@ -12,7 +12,7 @@ if str(LIB_DIR) not in sys.path:
     sys.path.insert(0, str(LIB_DIR))
 
 from xsession.store import SessionStore  # noqa: E402
-from xsession.sync import pull_client, push_client  # noqa: E402
+from xsession.sync import pull_client, push_client, request_save_after_compaction  # noqa: E402
 
 
 def handle_payload(payload: dict, store: SessionStore | None = None) -> dict:
@@ -50,7 +50,13 @@ def handle_payload(payload: dict, store: SessionStore | None = None) -> dict:
             elif tp.exists():
                 log_path = str(tp)
         push_client(st, cli="antigravity", native_id=conv_id, cwd=cwd, log_path=log_path)
-        return {}
+        # Only extend a turn that completed normally, and never one that a hook already extended.
+        if payload.get("continuationActive") or payload.get("terminationReason") != "NO_TOOL_CALL":
+            return {}
+        request = request_save_after_compaction(
+            st, cli="antigravity", native_id=conv_id, log_path=log_path
+        )
+        return {"decision": "continue", "reason": request} if request else {}
 
     return {}
 
