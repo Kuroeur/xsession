@@ -20,6 +20,7 @@ from .store import (
     _redact_obj,
     atomic_write_json,
     atomic_write_text,
+    parse_summary_slots,
     utc_now_iso,
 )
 
@@ -243,23 +244,23 @@ def _push_client_unlocked(
     existing = _read_transcript_lines(tpath)
 
     # Detect in-place rewind/truncation for this client's non-rewind turns
-    rewound_count = 0
+    removed: list[int] = []
     kept_records: list[dict[str, Any]] = []
-    for rec in existing:
+    for idx, rec in enumerate(existing):
         is_rewind_evt = (rec.get("meta") or {}).get("event") == "rewind"
         if not is_rewind_evt and _is_same_client(rec, client_key):
             tid = str(rec.get("turn_id", ""))
             replacement = new_by_id.get(tid)
             if replacement is None or replacement.get("content") != rec.get("content"):
-                rewound_count += 1
+                removed.append(idx)
                 continue
         kept_records.append(rec)
+    rewound_count = len(removed)
 
     existing_ids = {str(r.get("turn_id", "")) for r in kept_records if r.get("turn_id")}
     to_append = [t for t in normalized_turns if str(t.get("turn_id", "")) not in existing_ids]
 
     changed = rewound_count > 0 or len(to_append) > 0
-    notice_idx: int | None = None
     if rewound_count > 0:
         rewind_notice = {
             "turn_id": f"xsession:rewind:{client_key}:{time.time_ns() // 1_000_000}",
@@ -308,12 +309,8 @@ def _push_client_unlocked(
         meta["last_cli"] = cli
         meta["updated_at"] = utc_now_iso()
         meta["redaction_count"] = int(meta.get("redaction_count", 0)) + redaction_count
-        if (
-            notice_idx is not None
-            and type(meta.get("summary_saved_at_line")) is int
-            and meta["summary_saved_at_line"] > notice_idx
-        ):
-            meta["summary_saved_at_line"] = notice_idx
+        if removed:
+            store._shift_saved_lines_unlocked(sid, meta, removed)
         atomic_write_json(meta_path, meta)
         store._sync_index_entry(meta)
 
@@ -399,6 +396,26 @@ def push_client(
         )
 
 
+def _covering_summary_notices(
+    summary_path: Path,
+    omitted: list[dict[str, Any]],
+    first_line: int,
+    client_key: str,
+) -> list[str]:
+    """Point to each peer summary that covers turns a trimmed pull left out."""
+    if not omitted or not summary_path.exists():
+        return []
+    notices: list[str] = []
+    for peer, slot in parse_summary_slots(summary_path.read_text(encoding="utf-8")).items():
+        covered = omitted[: max(0, slot["saved_at_line"] - first_line)]
+        if peer != client_key and any(_is_same_client(r, peer) and _format_pull_turn(r) for r in covered):
+            notices.append(
+                f"SYSTEM: [xsession] {slot['cli']} saved its summary at {slot['updated_at']}, and it covers "
+                f"turns omitted above. If you need them, read the '{peer}' section of {summary_path}."
+            )
+    return notices
+
+
 def pull_client(
     store: SessionStore,
     cli: str,
@@ -436,6 +453,8 @@ def pull_client(
             header=header,
             omitted_notice="(... older synced turns omitted; run 'xsession tail' for full history)",
         )
+        omitted = records[head_line : head_line + formatted["omitted_before"]]
+        notices = _covering_summary_notices(sdir / "summary.md", omitted, head_line, client_key)
 
         entry["head_line"] = total_lines
         entry["updated_at"] = utc_now_iso()
@@ -461,5 +480,5 @@ def pull_client(
             "shown": formatted["shown"],
             "truncated": formatted["truncated"],
             "head_line": total_lines,
-            "text": formatted["text"],
+            "text": "\n\n".join([formatted["text"], *notices]),
         }

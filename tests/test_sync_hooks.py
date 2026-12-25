@@ -648,6 +648,154 @@ class LiveSyncAndHookTests(unittest.TestCase):
         self.assertIn("Initial AGY question", mount_after_all_um["unsaved_turns"]["text"])
         self.assertIn("Finished unsaved Codex work", mount_after_all_um["unsaved_turns"]["text"])
 
+    def _add_turns(self, sid: str, client: str, *contents: str, ts: str = "2026-12-25T08:00:00Z") -> None:
+        """Append synthetic user turns for one client directly to transcript.jsonl."""
+        path = self.store.session_dir(sid) / "transcript.jsonl"
+        with path.open("a", encoding="utf-8") as fh:
+            for content in contents:
+                fh.write(json.dumps({
+                    "turn_id": f"{client}:{content}",
+                    "ts": ts,
+                    "cli": client.split(":")[0],
+                    "client": client,
+                    "role": "user",
+                    "content": content,
+                    "meta": {},
+                }) + "\n")
+
+    def _save(self, sid: str, client: str, body: str = "Summary") -> dict:
+        cli, native_id = client.split(":")
+        return self.store.save_session(
+            sid, body, cli=cli, cwd=str(self.cwd), native_id=native_id, summary_only=True
+        )
+
+    def _unsaved(self, sid: str, client: str = "claude-code:new") -> dict:
+        cli, native_id = client.split(":")
+        mounted = self.store.mount_session(sid, cwd=str(self.cwd), cli=cli, native_id=native_id)
+        return mounted["unsaved_turns"]
+
+    def test_mount_compares_each_turn_with_its_own_clients_save(self) -> None:
+        sid = self.store.create_session("three-clis", cwd=str(self.cwd), cli="codex")["id"]
+        for client in ("codex:c", "antigravity:a", "claude-code:k"):
+            bind_client(self.store, sid, *client.split(":"))
+        self._add_turns(sid, "codex:c", "codex-saved")
+        self._save(sid, "codex:c")
+        self._add_turns(sid, "antigravity:a", "agy-never-saved")
+        self._add_turns(sid, "codex:c", "codex-after-its-save")
+        self._add_turns(sid, "antigravity:delegate-1", "old-delegate")
+        self._add_turns(sid, "codex:retired", "old-unmounted")
+        self._add_turns(sid, "claude-code:k", "claude-saved")
+        self._save(sid, "claude-code:k")
+
+        # Claude Code's later save must not hide what the other two never saved, and turns
+        # without a mounted owner stay covered by the latest save.
+        unsaved = self._unsaved(sid)
+        self.assertEqual(
+            unsaved["text"], "USER (antigravity): agy-never-saved\n\nUSER (codex): codex-after-its-save"
+        )
+        self.assertEqual(unsaved["since_line"], 1)
+        self.assertEqual(
+            self._unsaved(sid, "antigravity:a")["text"], "USER (codex): codex-after-its-save"
+        )
+
+        self._add_turns(sid, "antigravity:delegate-2", "new-delegate")
+        self.assertIn("new-delegate", self._unsaved(sid)["text"])
+        self._save(sid, "codex:c")
+        self._save(sid, "antigravity:a")
+        self.assertEqual((self._unsaved(sid)["count"], self._unsaved(sid)["behind_lines"]), (0, 0))
+
+    def test_mount_after_format_transition_keeps_old_summary_coverage(self) -> None:
+        for has_saved_line in (False, True):
+            with self.subTest(has_saved_line=has_saved_line):
+                name = f"transition-{has_saved_line}"
+                sid = self.store.create_session(name, cwd=str(self.cwd), cli="codex")["id"]
+                sdir = self.store.session_dir(sid)
+                for client in ("codex:c", "antigravity:a"):
+                    bind_client(self.store, sid, *client.split(":"))
+                self._add_turns(sid, "codex:c", "covered-by-old-summary", ts="2026-12-19T12:00:00Z")
+                self._add_turns(sid, "codex:c", "after-old-summary", ts="2026-12-21T12:00:00Z")
+                (sdir / "summary.md").write_text("# Old\n\n## Goal\nOld format.\n", encoding="utf-8")
+                os.utime(sdir / "summary.md", (1797724800, 1797724800))  # 2026-12-20T00:00:00Z
+                meta = json.loads((sdir / "meta.json").read_text(encoding="utf-8"))
+                del meta["summary_saved_at_line"]
+                if has_saved_line:
+                    meta["summary_saved_at_line"] = 1
+                (sdir / "meta.json").write_text(json.dumps(meta), encoding="utf-8")
+
+                self._save(sid, "antigravity:a")
+                self.assertEqual(self._unsaved(sid)["text"], "USER (codex): after-old-summary")
+
+    def test_rewind_moves_every_saved_line(self) -> None:
+        sid = self.store.create_session("rewind-saves", cwd=str(self.cwd), cli="codex")["id"]
+        bind_client(self.store, sid, "antigravity", self.conv_id)
+        bind_client(self.store, sid, "codex", "c")
+
+        def steps(*contents: str) -> None:
+            self._write_agy_steps([
+                {
+                    "step_index": index,
+                    "source": "MODEL",
+                    "type": "PLANNER_RESPONSE",
+                    "created_at": f"2026-12-25T08:00:0{index}Z",
+                    "content": content,
+                }
+                for index, content in enumerate(contents)
+            ])
+
+        steps("agy-kept", "agy-rewound-1", "agy-rewound-2")
+        push_client(self.store, "antigravity", self.conv_id)
+        self._add_turns(sid, "codex:c", "codex-saved")
+        self._save(sid, "codex:c", "Codex body")
+        self._add_turns(sid, "codex:c", "codex-unsaved-1", "codex-unsaved-2")
+        self._save(sid, f"antigravity:{self.conv_id}", "Antigravity body")
+
+        steps("agy-kept")
+        self.assertEqual(push_client(self.store, "antigravity", self.conv_id)["rewound"], 2)
+        summary = (self.store.session_dir(sid) / "summary.md").read_text(encoding="utf-8")
+        slots = parse_summary_slots(summary)
+        self.assertEqual(slots["codex:c"]["saved_at_line"], 2)
+        self.assertEqual(slots[f"antigravity:{self.conv_id}"]["saved_at_line"], 4)
+        self.assertEqual(slots["codex:c"]["body"], "Codex body")
+        text = self._unsaved(sid)["text"]
+        self.assertNotIn("codex-saved", text)
+        self.assertIn("codex-unsaved-1", text)
+        self.assertIn("codex-unsaved-2", text)
+
+    def test_trimmed_pull_points_to_the_summary_that_covers_omitted_turns(self) -> None:
+        sid = self.store.create_session("pointer", cwd=str(self.cwd), cli="codex")["id"]
+        for client in ("codex:c", "antigravity:a", "claude-code:k"):
+            bind_client(self.store, sid, *client.split(":"))
+        pointer = "saved its summary"
+
+        def pull(max_chars: int = 250) -> str:
+            return pull_client(self.store, "claude-code", "k", max_chars=max_chars)["text"]
+
+        # Trimmed without a newer save, and saved without trimming: nothing to point to.
+        self._add_turns(sid, "codex:c", "codex-long-1 " + "A" * 300, "codex-last-1")
+        text = pull()
+        self.assertIn("older synced turns omitted", text)
+        self.assertNotIn(pointer, text)
+        self._add_turns(sid, "codex:c", "codex-short")
+        self._save(sid, "codex:c")
+        self.assertNotIn(pointer, pull())
+
+        # Codex saved after the omitted turn. Antigravity saved too, but nothing of it was omitted.
+        self._add_turns(sid, "codex:c", "codex-long-2 " + "A" * 300)
+        self._save(sid, "codex:c")
+        self._add_turns(sid, "antigravity:a", "agy-last")
+        self._save(sid, "antigravity:a")
+        text = pull()
+        self.assertNotIn("codex-long-2", text)
+        self.assertIn("USER (antigravity): agy-last", text)
+        self.assertEqual(text.count(pointer), 1)
+        self.assertIn("'codex:c'", text)
+        self.assertIn(str(self.store.session_dir(sid) / "summary.md"), text)
+        self.assertEqual(pull(), "")
+
+        # A save from before the omitted turns does not cover them.
+        self._add_turns(sid, "codex:c", "codex-long-3 " + "A" * 300, "codex-last-3")
+        self.assertNotIn(pointer, pull())
+
     def test_mount_legacy_session_without_saved_line_uses_summary_mtime(self) -> None:
         created = self.store.create_session("legacy-mtime", cwd=str(self.cwd), cli="codex")
         sid = created["id"]

@@ -279,11 +279,15 @@ def _format_turns_window(
     header: str = "",
     omitted_notice: str = "(... older turns omitted; run 'xsession tail' for full history)",
 ) -> dict[str, Any]:
-    """Format a slice of transcript records into a capped text window."""
+    """Format a slice of transcript records into a capped text window.
+
+    `omitted_before` is the index of the first shown record: earlier ones did not fit.
+    """
     formatted_blocks: list[str] = []
+    block_positions: list[int] = []
     peer_tool_counts: dict[str, int] = {}
     peer_has_reply: set[str] = set()
-    for rec in records:
+    for position, rec in enumerate(records):
         if exclude_client and _is_same_client(rec, exclude_client):
             continue
         r_cli = str(rec.get("cli", "unknown"))
@@ -295,6 +299,7 @@ def _format_turns_window(
         block = _format_pull_turn(rec)
         if block:
             formatted_blocks.append(block)
+            block_positions.append(position)
 
     for peer_cli, tool_cnt in peer_tool_counts.items():
         if peer_cli not in peer_has_reply:
@@ -302,9 +307,10 @@ def _format_turns_window(
                 f"SYSTEM: [xsession] {peer_cli} recorded {tool_cnt} tool step(s) without a final reply yet "
                 "(in progress or interrupted); run 'xsession tail' to inspect."
             )
+            block_positions.append(len(records))
 
     if not formatted_blocks:
-        return {"count": 0, "shown": 0, "truncated": False, "text": ""}
+        return {"count": 0, "shown": 0, "truncated": False, "omitted_before": 0, "text": ""}
 
     selected: list[str] = []
     used_chars = (len(header) + 1) if header else 0
@@ -333,6 +339,7 @@ def _format_turns_window(
         "count": len(formatted_blocks),
         "shown": len(selected),
         "truncated": truncated,
+        "omitted_before": block_positions[-len(selected)] if truncated else 0,
         "text": "\n\n".join(lines),
     }
 
@@ -607,6 +614,31 @@ class SessionStore:
             "meta": meta,
         }
 
+    def _latest_saved_line(
+        self,
+        meta: dict[str, Any],
+        summary_path: Path,
+        summary_text: str,
+        records: list[dict[str, Any]],
+    ) -> int:
+        """Return the transcript line of the latest save by any client."""
+        raw_saved_line = meta.get("summary_saved_at_line")
+        if type(raw_saved_line) is int:
+            return min(max(0, raw_saved_line), len(records))
+        if not summary_text.strip() or _INITIAL_SUMMARY_MARKER in summary_text:
+            return 0
+        # Legacy session without summary_saved_at_line: count turns recorded
+        # strictly after summary.md's last modification time as unsaved.
+        try:
+            mtime_dt = datetime.fromtimestamp(summary_path.stat().st_mtime, tz=timezone.utc)
+        except OSError:
+            return len(records)
+        for idx, rec in enumerate(records):
+            rec_dt = _parse_iso_ts(str(rec.get("ts") or ""))
+            if rec_dt is not None and rec_dt > mtime_dt:
+                return idx
+        return len(records)
+
     def _unsaved_turns_for_mount(
         self,
         sid: str,
@@ -617,33 +649,42 @@ class SessionStore:
         exclude_client: str | None = None,
         max_chars: int = DEFAULT_MAX_PULL_CHARS,
     ) -> dict[str, Any]:
+        """Return the turns that no summary covers.
+
+        Each turn is compared with the last save of the client that wrote it, so one
+        client's save never hides another's unsaved turns.
+        """
+        from .sync import _load_refs
+
         records = _read_transcript_lines(self._transcript_path(sid))
         total_lines = len(records)
+        latest = self._latest_saved_line(meta, summary_path, summary_text, records)
 
-        raw_saved_line = meta.get("summary_saved_at_line")
-        if type(raw_saved_line) is int:
-            saved_at_line = min(max(0, raw_saved_line), total_lines)
-        elif not summary_text.strip() or _INITIAL_SUMMARY_MARKER in summary_text:
-            saved_at_line = 0
-        else:
-            # Legacy session without summary_saved_at_line: include turns recorded
-            # strictly after summary.md's last modification time.
-            saved_at_line = total_lines
-            try:
-                mtime_dt = datetime.fromtimestamp(summary_path.stat().st_mtime, tz=timezone.utc)
-            except OSError:
-                mtime_dt = None
-            if mtime_dt is not None:
-                for idx, rec in enumerate(records):
-                    rec_dt = _parse_iso_ts(str(rec.get("ts") or ""))
-                    if rec_dt is not None and rec_dt > mtime_dt:
-                        saved_at_line = idx
-                        break
+        slots = parse_summary_slots(summary_text)
+        saved_lines: dict[str, int] = {}
+        if slots:
+            # A mounted client without a slot is covered only by the summary that existed
+            # before per-client slots, if there was one.
+            for client, entry in _load_refs(self)["clients"].items():
+                if isinstance(entry, dict) and entry.get("session_id") == sid:
+                    saved_lines[client] = int(meta.get("legacy_saved_at_line") or 0)
+            saved_lines.update((client, slot["saved_at_line"]) for client, slot in slots.items())
 
-        candidate_records = records[saved_at_line:]
+        def is_unsaved(idx: int, rec: dict[str, Any]) -> bool:
+            for client, line in saved_lines.items():
+                if _is_same_client(rec, client):
+                    return idx >= line
+            # Unmounted clients and delegated tasks have no slot of their own.
+            return idx >= latest
+
+        unsaved = [
+            (idx, rec)
+            for idx, rec in enumerate(records)
+            if is_unsaved(idx, rec) and not (exclude_client and _is_same_client(rec, exclude_client))
+        ]
+        saved_at_line = unsaved[0][0] if unsaved else total_lines
         formatted = _format_turns_window(
-            candidate_records,
-            exclude_client=exclude_client,
+            [rec for _, rec in unsaved],
             max_chars=max_chars,
             header="",
             omitted_notice="(... older unsaved turns omitted; run 'xsession tail' for full history)",
@@ -743,6 +784,30 @@ class SessionStore:
             "remaining_slots": len(slots),
             "summary_saved_at_line": new_saved_at_line,
         }
+
+    def _shift_saved_lines_unlocked(
+        self, session_id: str, meta: dict[str, Any], removed: list[int]
+    ) -> None:
+        """Move saved line numbers after a rewind removed the given transcript indexes.
+
+        Updates `meta` in place; the caller must write it and hold self.lock().
+        """
+
+        def shift(line: int) -> int:
+            return line - sum(idx < line for idx in removed)
+
+        for key in ("summary_saved_at_line", "legacy_saved_at_line"):
+            if type(meta.get(key)) is int:
+                meta[key] = shift(meta[key])
+
+        summary_path = self._summary_path(session_id)
+        slots = parse_summary_slots(summary_path.read_text(encoding="utf-8")) if summary_path.exists() else {}
+        if slots:
+            for slot in slots.values():
+                slot["saved_at_line"] = shift(slot["saved_at_line"])
+            new_summary = render_summary_slots(slots)
+            atomic_write_text(summary_path, new_summary)
+            meta["summary_hash"] = sha256_text(new_summary)
 
     def remove_summary_slot(self, session_id: str, client_key: str) -> dict[str, Any]:
         """Remove a client's summary slot from summary.md under the store lock."""
@@ -908,7 +973,8 @@ class SessionStore:
                         fh.write("\n".join(new_lines) + "\n")
                     added_turns = len(new_lines)
 
-            total_lines = len(_read_transcript_lines(transcript_path))
+            records = _read_transcript_lines(transcript_path)
+            total_lines = len(records)
 
             redacted_summary, sum_redactions = redact_text(summary_text)
             redaction_count += sum_redactions
@@ -921,6 +987,11 @@ class SessionStore:
 
             slot_key: str | None = None
             if client_key is not None:
+                if not existing_slots:
+                    # The first slot replaces an unslotted summary, which covered every client.
+                    meta["legacy_saved_at_line"] = self._latest_saved_line(
+                        meta, summary_path, current_summary, records
+                    )
                 slot_key = client_key
                 new_slot = {
                     "client": slot_key,
