@@ -791,6 +791,55 @@ class LiveSyncAndHookTests(unittest.TestCase):
             self.assertIn(expected, pulled["text"])
         self.assertNotIn("agy-0", pulled["text"])
 
+    def _agy_replies(self, *contents: str) -> None:
+        self._write_agy_steps([
+            {
+                "step_index": index,
+                "source": "MODEL",
+                "type": "PLANNER_RESPONSE",
+                "created_at": f"2026-12-25T08:00:0{index}Z",
+                "content": content,
+            }
+            for index, content in enumerate(contents)
+        ])
+        push_client(self.store, "antigravity", self.conv_id)
+
+    def test_push_keeps_turns_that_a_peer_added_in_the_meantime(self) -> None:
+        sid = self.store.create_session("both-working", cwd=str(self.cwd), cli="codex")["id"]
+        bind_client(self.store, sid, "antigravity", self.conv_id)
+        bind_client(self.store, sid, "codex", "c")
+
+        # Codex finishes while Antigravity is still working on its own reply.
+        self._add_turns(sid, "codex:c", "codex-result")
+        self._agy_replies("agy-result")
+        self.assertEqual(client_status(self.store, "antigravity", self.conv_id)["behind_lines"], 1)
+
+        pulled = pull_client(self.store, "antigravity", self.conv_id)["text"]
+        self.assertIn("codex-result", pulled)
+        self.assertNotIn("agy-result", pulled)
+        self.assertFalse(pull_client(self.store, "antigravity", self.conv_id)["text"])
+
+        # Its own later replies are never unread for it.
+        self._agy_replies("agy-result", "agy-result-2")
+        self.assertEqual(client_status(self.store, "antigravity", self.conv_id)["behind_lines"], 0)
+        self.assertFalse(pull_client(self.store, "antigravity", self.conv_id)["text"])
+
+    def test_own_rewind_keeps_turns_that_a_peer_added_in_the_meantime(self) -> None:
+        sid = self.store.create_session("rewind-while-behind", cwd=str(self.cwd), cli="codex")["id"]
+        bind_client(self.store, sid, "antigravity", self.conv_id)
+        bind_client(self.store, sid, "codex", "c")
+        self._agy_replies("agy-kept", "agy-rewound-1", "agy-rewound-2")
+        self.assertFalse(pull_client(self.store, "antigravity", self.conv_id)["text"])
+
+        self._add_turns(sid, "codex:c", "codex-unread-1", "codex-unread-2")
+        self._agy_replies("agy-kept", "agy-new")
+        pulled = pull_client(self.store, "antigravity", self.conv_id)["text"]
+        self.assertIn("codex-unread-1", pulled)
+        self.assertIn("codex-unread-2", pulled)
+        self.assertNotIn("agy-", pulled)
+        self.assertNotIn("rewound", pulled)
+        self.assertFalse(pull_client(self.store, "antigravity", self.conv_id)["text"])
+
     def test_trimmed_pull_points_to_the_summary_that_covers_omitted_turns(self) -> None:
         sid = self.store.create_session("pointer", cwd=str(self.cwd), cli="codex")["id"]
         for client in ("codex:c", "antigravity:a", "claude-code:k"):

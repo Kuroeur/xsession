@@ -142,7 +142,7 @@ def client_status(
 
         meta = json.loads(meta_path.read_text(encoding="utf-8"))
         tpath = store.session_dir(sid) / "transcript.jsonl"
-        total_lines = len(_read_transcript_lines(tpath))
+        records = _read_transcript_lines(tpath)
         head_line = int(entry.get("head_line", 0))
         peers = [
             k
@@ -156,8 +156,8 @@ def client_status(
             "name": meta.get("name", ""),
             "status": meta.get("status", ""),
             "head_line": head_line,
-            "total_lines": total_lines,
-            "behind_lines": max(0, total_lines - head_line),
+            "total_lines": len(records),
+            "behind_lines": sum(not _is_same_client(rec, client_key) for rec in records[head_line:]),
             "active_clients": sorted(peers),
         }
 
@@ -180,7 +180,6 @@ def _push_client_unlocked(
     cwd: str | None = None,
     log_path: str | None = None,
     skip_if_unchanged: bool = False,
-    advance_self_head: bool = True,
 ) -> dict[str, Any]:
     """Internal push implementation; caller must hold _store_lock(store)."""
     entry = refs["clients"].get(client_key)
@@ -289,13 +288,11 @@ def _push_client_unlocked(
             tpath,
             "\n".join(json.dumps(r, ensure_ascii=False) for r in final_records) + "\n",
         )
-        # Keep each peer's place, so its next pull has its unread turns and the rewind notice
-        for peer_key, peer_entry in refs["clients"].items():
-            if peer_key == client_key or not isinstance(peer_entry, dict):
-                continue
-            if peer_entry.get("session_id") == sid:
-                peer_head = _shift_line(int(peer_entry.get("head_line", 0)), removed)
-                peer_entry["head_line"] = min(peer_head, notice_idx)
+        # Keep each client's place, so its next pull has its unread turns and the rewind notice
+        for mounted_entry in refs["clients"].values():
+            if isinstance(mounted_entry, dict) and mounted_entry.get("session_id") == sid:
+                head = _shift_line(int(mounted_entry.get("head_line", 0)), removed)
+                mounted_entry["head_line"] = min(head, notice_idx)
         total_lines = len(final_records)
     elif to_append:
         with tpath.open("a", encoding="utf-8") as fh:
@@ -304,8 +301,7 @@ def _push_client_unlocked(
     else:
         total_lines = len(existing)
 
-    if advance_self_head:
-        entry["head_line"] = total_lines
+    # Leave head_line alone: turns that peers added in the meantime are still unread.
     if sig:
         entry["last_log_sig"] = sig
     entry["updated_at"] = utc_now_iso()
@@ -358,7 +354,6 @@ def _sync_peers_unlocked(
                 peer_cli,
                 peer_native_id,
                 skip_if_unchanged=True,
-                advance_self_head=False,
             )
             total_added += int(res.get("added", 0))
         except Exception:
@@ -400,7 +395,6 @@ def push_client(
             cwd=cwd,
             log_path=log_path,
             skip_if_unchanged=False,
-            advance_self_head=True,
         )
 
 
