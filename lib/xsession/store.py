@@ -248,6 +248,11 @@ def _is_same_client(rec: dict[str, Any], client_key: str) -> bool:
     return tid.startswith(f"{client_key}:")
 
 
+def _is_known_to_client(rec: dict[str, Any], client_key: str) -> bool:
+    """A client knows its own turns, and the tasks it delegated because it got the replies directly."""
+    return _is_same_client(rec, client_key) or (rec.get("meta") or {}).get("delegated_by") == client_key
+
+
 def _format_pull_turn(rec: dict[str, Any]) -> str | None:
     role = str(rec.get("role", ""))
     cli = str(rec.get("cli", "unknown"))
@@ -293,7 +298,7 @@ def _format_turns_window(
     peer_tool_counts: dict[str, int] = {}
     peer_has_reply: set[str] = set()
     for position, rec in enumerate(records):
-        if exclude_client and _is_same_client(rec, exclude_client):
+        if exclude_client and _is_known_to_client(rec, exclude_client):
             continue
         r_cli = str(rec.get("cli", "unknown"))
         r_role = str(rec.get("role", ""))

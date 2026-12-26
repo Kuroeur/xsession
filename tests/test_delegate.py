@@ -20,7 +20,7 @@ sys.path.insert(0, str(XSESSION_ROOT / "lib"))
 
 from xsession.delegate import DELEGATE_DEPTH_ENV, delegate_task, run_managed_subprocess  # noqa: E402
 from xsession.store import SessionStore, XSessionError  # noqa: E402
-from xsession.sync import bind_client, pull_client  # noqa: E402
+from xsession.sync import bind_client, client_status, pull_client  # noqa: E402
 
 
 class DelegateTests(unittest.TestCase):
@@ -148,7 +148,7 @@ print(json.dumps({{
         self.assertIn("Review sync.py for edge cases", run_inv["prompt"])
         self.assertEqual(clean_inv["args"], ["conversations", "clean", "--yes", "temp-agy-conv-999"])
 
-        # Caller's head_line was advanced -> caller pull sees 0
+        # The caller already got the reply directly, so its pull sees 0
         caller_pull = pull_client(self.store, "codex", "codex-caller-1")
         self.assertEqual(caller_pull["count"], 0)
 
@@ -171,6 +171,33 @@ print(json.dumps({{
         self.assertIn("--sandbox", invocations2[2]["args"])
         self.assertIn("--dangerously-skip-permissions", invocations2[2]["args"])
         self.assertNotIn("accept-edits", invocations2[2]["args"])
+
+    def test_caller_still_pulls_what_a_peer_added_while_the_task_ran(self) -> None:
+        sid = self.store.create_session("delegate-while-peer-works", cwd=str(self.cwd), cli="codex")["id"]
+        bind_client(self.store, sid, "codex", "codex-caller-1")
+        bind_client(self.store, sid, "claude-code", "claude-peer-1")
+        transcript = self.store.session_dir(sid) / "transcript.jsonl"
+
+        def run_while_peer_replies(*args, **kwargs):
+            peer_turn = {
+                "turn_id": "claude-code:claude-peer-1:1", "ts": "2026-12-26T00:00:00Z", "cli": "claude-code",
+                "client": "claude-code:claude-peer-1", "role": "assistant", "content": "Peer finished its part",
+            }
+            with transcript.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps(peer_turn) + "\n")
+            return run_managed_subprocess(*args, **kwargs)
+
+        with patch("xsession.delegate.run_managed_subprocess", side_effect=run_while_peer_replies):
+            delegate_task(
+                self.store, sid, to_cli="antigravity", task="Review sync.py", cwd=str(self.cwd),
+                from_cli="codex", from_native_id="codex-caller-1",
+            )
+
+        self.assertEqual(client_status(self.store, "codex", "codex-caller-1")["behind_lines"], 1)
+        pulled = pull_client(self.store, "codex", "codex-caller-1")
+        self.assertEqual(pulled["count"], 1)
+        self.assertIn("Peer finished its part", pulled["text"])
+        self.assertEqual(pull_client(self.store, "codex", "codex-caller-1")["count"], 0)
 
     def test_delegate_failure_preserves_partial_progress(self) -> None:
         fail_stub = self.tmp / "fail-agy.py"

@@ -29,7 +29,6 @@ from .sync import (
     _format_pull_turn,
     _load_refs,
     _read_transcript_lines,
-    _save_refs,
     _store_lock,
     make_client_key,
     push_client,
@@ -413,16 +412,7 @@ def delegate_task(
             fh.write(json.dumps(red_asst, ensure_ascii=False) + "\n")
         total_lines = len(_read_transcript_lines(tpath))
 
-        # Advance caller's head_line so caller doesn't re-pull what it just received directly,
-        # while other mounted peers WILL pull this delegated exchange on their next turn.
-        if caller_key:
-            refs = _load_refs(store)
-            caller_entry = refs["clients"].get(caller_key)
-            if isinstance(caller_entry, dict) and caller_entry.get("session_id") == sid:
-                caller_entry["head_line"] = total_lines
-                caller_entry["updated_at"] = utc_now_iso()
-                _save_refs(store, refs)
-
+        # The caller's pull skips this exchange through `delegated_by`; other mounted peers pull it.
         meta_path = sdir / "meta.json"
         meta = json.loads(meta_path.read_text(encoding="utf-8"))
         meta["turn_count"] = total_lines

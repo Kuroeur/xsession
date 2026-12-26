@@ -17,6 +17,7 @@ from .store import (
     _INITIAL_SUMMARY_MARKER,
     _format_pull_turn,
     _format_turns_window,
+    _is_known_to_client,
     _is_same_client,
     _parse_iso_ts,
     _read_transcript_lines,
@@ -157,7 +158,7 @@ def client_status(
             "status": meta.get("status", ""),
             "head_line": head_line,
             "total_lines": len(records),
-            "behind_lines": sum(not _is_same_client(rec, client_key) for rec in records[head_line:]),
+            "behind_lines": sum(not _is_known_to_client(rec, client_key) for rec in records[head_line:]),
             "active_clients": sorted(peers),
         }
 
